@@ -1982,8 +1982,8 @@ mod tests {
 
     #[test]
     fn mcp_do_atlassian_so_com_type_e_url() {
-        let ok = json!({"mcpServers": {"atlassian": {"type": "http", "url": "https://mcp.atlassian.com/v1/mcp"}, "outro": {}}});
-        assert_eq!(atlassian_mcp(&ok), Some(json!({"type": "http", "url": "https://mcp.atlassian.com/v1/mcp"})));
+        let ok = json!({"mcpServers": {"atlassian": {"type": "http", "url": "https://mcp.atlassian.com/v2/mcp"}, "outro": {}}});
+        assert_eq!(atlassian_mcp(&ok), Some(json!({"type": "http", "url": "https://mcp.atlassian.com/v2/mcp"})));
         let com_header = json!({"mcpServers": {"atlassian": {"type": "http", "url": "u", "headers": {"Authorization": "x"}}}});
         assert_eq!(atlassian_mcp(&com_header), None, "header pode ter segredo: não vai para a linha de comando");
         assert_eq!(atlassian_mcp(&json!({"mcpServers": {}})), None);
