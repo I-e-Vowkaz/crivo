@@ -241,6 +241,16 @@ impl Provider {
         Ok(me)
     }
 
+    /// O agente pode responder a quem comenta neste repositório? O GitHub diz no evento se a pessoa
+    /// é membro (`github_can_ask`); o Bitbucket não diz, e os escopos do token não deixam perguntar.
+    /// Lá, só em repositório privado, onde quem comenta já tem acesso.
+    pub async fn answers_in(&self, repo: &RepoRef) -> bool {
+        match self {
+            Provider::Bitbucket(s) => s.is_private(&repo.slug).await,
+            Provider::Github(_) => true,
+        }
+    }
+
     /// O comentário a que `c` responde é meu? Sem `parent`, não.
     pub async fn parent_is_mine(&self, c: &CommentRef, me: &Me) -> AppResult<bool> {
         let Some(parent) = c.parent else { return Ok(false) };

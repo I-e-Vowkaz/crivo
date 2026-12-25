@@ -28,7 +28,7 @@ def make_pull(number, src, dest, **extra):
                             "repository": {"full_name": "acme/site"}}} | extra
 
 
-def bitbucket_api(pulls, posts):
+def bitbucket_api(pulls, posts, repo):
     class Api(BaseHTTPRequestHandler):
         def reply(self, body, status=200):
             raw = json.dumps(body).encode()
@@ -42,7 +42,7 @@ def bitbucket_api(pulls, posts):
             path = self.path.split("?")[0]
             pages = {"/2.0/user": {"uuid": BOT, "display_name": "Crivo", "account_id": "bot-1"},
                      "/2.0/repositories/acme": {"size": 1, "values": []},
-                     "/2.0/repositories/acme/site": {"is_private": True, "full_name": "acme/site"},
+                     "/2.0/repositories/acme/site": repo,
                      PULLS: {"values": [p for p in pulls.values() if p["state"] == "OPEN"]},
                      f"{PULLS}/7/comments/1": {"id": 1, "user": {"uuid": BOT}}}
             pages |= {f"{PULLS}/{n}": p for n, p in pulls.items()}
@@ -101,12 +101,12 @@ def main():
         (base / "bin/claude").write_text(demo.FAKE_CLAUDE)
         (base / "bin/claude").chmod(0o755)
         shas, dest = demo.make_repo(base)
-        pulls = {}
+        pulls, repo = {}, {"is_private": True, "full_name": "acme/site"}
         with socket.socket() as s:
             s.bind(("127.0.0.1", 0))
             port = s.getsockname()[1]
         env = {"PATH": f"{base}/bin:{os.environ['PATH']}", "HOME": str(base), "XDG_DATA_HOME": f"{base}/data",
-               "CRIVO_BITBUCKET_API": bitbucket_api(pulls, posts), "CRIVO_SECRET_BITBUCKET_TOKEN": "token-falso-123",
+               "CRIVO_BITBUCKET_API": bitbucket_api(pulls, posts, repo), "CRIVO_SECRET_BITBUCKET_TOKEN": "token-falso-123",
                "CRIVO_SECRET_WEBHOOK_SECRET": demo.SECRET, "DBUS_SESSION_BUS_ADDRESS": "unix:path=/nonexistent"}
         conf = ["--email", "bot@example.com", "--workspace", "acme", "--bitbucket-repos", "site", "--repos-root",
                 f"{base}/projects", "--scope", "all", "--webhook-port", str(port), "--webhook-bind", "127.0.0.1"]
@@ -141,6 +141,12 @@ def main():
         comment(92, ANA, "por que subtrai?")
         check("responde a pessoa, uma vez, na mesma conversa", wait(lambda: len(to(7)) > 1)
               and not wait(lambda: len(to(7)) > 2, 4) and to(7)[1].get("parent") == {"id": 92}, to(7))
+
+        repo["is_private"] = False
+        comment(93, ANA, "e agora?")
+        check("repositório público: não responde a quem pode ser de fora",
+              wait(lambda: logged("93", "repositório público"), 10) and len(to(7)) == 2)
+        repo["is_private"] = True
 
         other = {"repository": {"full_name": "visita/site"}}
         pulls[9] = make_pull(9, shas[9], dest)

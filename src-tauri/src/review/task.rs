@@ -5,7 +5,7 @@
 //! cruzado) não fica sem review.
 //!
 //! - Os PRs abertos da task nos outros repos monitorados (`related::task_prs`: mesma branch ou
-//!   mesma chave de card). Ficam de fora os meus (não faz sentido revisar o próprio PR), os que
+//!   mesma chave de card). Ficam de fora os meus (não faz sentido revisar o próprio PR), os rascunhos, os que
 //!   já estão revisando e os que já têm review dos mesmos commits.
 //! - Os outros clones da pasta, menos os ocultados e os que têm PR da task: a branch local com o
 //!   nome da task (a branch ou a chave do card) vira review de branch local, como em Minhas
@@ -37,6 +37,7 @@ struct Other {
     label: String,
     authored: bool,
     external: bool,
+    draft: bool,
     running: bool,
     /// Pasta do review concluído nos commits atuais do PR, quando há.
     current: Option<String>,
@@ -86,17 +87,17 @@ async fn others(host: &Host, slug: &str, branch: &str, key: Option<&str>) -> App
         let prs = related::task_prs(&conn, slug, branch, key)?;
         let mut others = Vec::new();
         for p in &prs {
-            let (authored, running, current, title, external): (bool, bool, Option<String>, String, bool) = conn.query_row(
+            let (authored, running, current, title, external, draft): (bool, bool, Option<String>, String, bool, bool) = conn.query_row(
                 "SELECT p.category = 'authored',
                         EXISTS (SELECT 1 FROM review_runs WHERE pr_id = p.id AND status = 'running'),
                         (SELECT run_dir FROM review_runs WHERE pr_id = p.id AND status = 'completed'
                            AND substr(source_sha, 1, length(p.source_sha)) = p.source_sha
                            AND substr(dest_sha, 1, length(p.dest_sha)) = p.dest_sha
                          ORDER BY started_at DESC LIMIT 1),
-                        p.title, p.external
+                        p.title, p.external, p.draft
                  FROM pull_requests p WHERE p.id = ?1",
                 [p.id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
             )?;
             let other_key = card_key(&p.source_branch, &title);
             let other_prs = related::task_prs(&conn, &p.slug, &p.source_branch, other_key.as_deref())?;
@@ -107,6 +108,7 @@ async fn others(host: &Host, slug: &str, branch: &str, key: Option<&str>) -> App
                 label: p.label(),
                 authored,
                 external,
+                draft,
                 running,
                 current,
                 branch: p.source_branch.clone(),
@@ -129,6 +131,10 @@ async fn others(host: &Host, slug: &str, branch: &str, key: Option<&str>) -> App
         }
         if o.external {
             skipped.push(format!("{label}: autor de fora do repositório; revise com um clique nele"));
+            continue;
+        }
+        if o.draft {
+            skipped.push(format!("{label}: rascunho; revise com um clique nele"));
             continue;
         }
         if o.running {
@@ -252,4 +258,29 @@ async fn changed(l: &related::Lookup<'_>, run_dir: &Path) -> Vec<String> {
 
 fn moved_text(moved: &[String]) -> String {
     format!(" (mesmos commits, mas {} mudou desde o último review)", moved.join(", "))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn irmao_em_rascunho_nao_comeca() {
+        let dir = std::env::temp_dir().join(format!("prr-rascunho-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let conn = crate::db::open_in_memory().unwrap();
+        crate::db::set_setting(&conn, "repos.root", &serde_json::json!(dir)).unwrap();
+        conn.execute_batch(
+            "INSERT INTO repositories (id, workspace, slug) VALUES (1, 'ws', 'acme-back'), (2, 'ws', 'acme-front');
+             INSERT INTO pull_requests (id, repository_id, bb_id, title, url, author_uuid, source_branch, dest_branch,
+               source_sha, dest_sha, state, created_on, updated_on, category, draft)
+             VALUES (2, 2, 30, 't', 'u', '{a}', 'PROJ-7', 'dev', 's', 'd', 'OPEN', 'x', 'x', 'review_requested', 1);",
+        )
+        .unwrap();
+        let host = Host::Cli(super::super::CliHost::with_slots(conn, dir.join("app.db"), 0));
+        let (started, skipped) = others(&host, "acme-back", "PROJ-7", Some("PROJ-7")).await.unwrap();
+        assert!(started.is_empty(), "{started:?}");
+        assert!(skipped.len() == 1 && skipped[0].contains("rascunho"), "{skipped:?}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

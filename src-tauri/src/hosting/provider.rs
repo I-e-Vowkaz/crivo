@@ -22,7 +22,7 @@ pub struct BitbucketSession {
 }
 
 impl BitbucketSession {
-    async fn is_private(&self, slug: &str) -> bool {
+    pub(super) async fn is_private(&self, slug: &str) -> bool {
         let path = format!("/repositories/{}/{slug}", self.workspace);
         let got = self.client.get_json::<Value>(&path, &[("fields", "is_private")]).await;
         got.is_ok_and(|r| r.body["is_private"] == true)

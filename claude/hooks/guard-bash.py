@@ -224,8 +224,11 @@ def seg_reason(cmd, args):
 
 
 def pieces(tok):
-    """O argumento inteiro e o caminho que ele pode levar junto (`--file=x`, `-f/x`)."""
-    return {tok, *tok.split("="), *re.findall(r"^-\w+?([/~].*)", tok)} - {""}
+    """O argumento inteiro e o caminho que ele pode levar junto (`--file=x`, `-f/x`, `-f../x`, `-nfx`)."""
+    # não dá para saber em que letra as opções juntas acabam: confere o que sobra depois de cada uma
+    short = re.match(r"-\w+", tok)
+    stuck = [tok[i:] for i in range(2, short.end() + 1)] if short else []
+    return {tok, *tok.split("="), *stuck} - {""}
 
 
 def word_reason(word, cwds, roots, areas, paths):

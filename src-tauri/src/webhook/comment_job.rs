@@ -268,6 +268,11 @@ cite arquivo fora do worktree do review, do card, dos achados e dos projetos rel
 
 /// `run_with` com o chat do review de verdade.
 pub async fn run(host: Host, me: &Me, provider: &Provider, ev: CommentEvent) {
+    let maybe_mine = ev.at.parent.is_some() || me.mentioned_in(ev.at.repo.kind, &ev.text);
+    if maybe_mine && !me.is(&ev.author_ids) && !provider.answers_in(&ev.at.repo).await {
+        let why = "repositório público do Bitbucket: não dá para saber se quem comentou é membro";
+        return log(&ev.at.repo.label(ev.at.pr), &format!("sem resposta ao {}: {why}", ev.at.key()));
+    }
     let slots = host.state().review_slots.clone();
     let (h, repo) = (host.clone(), ev.at.repo.clone());
     let answer = async move |run_id: &str, question: &str| -> Result<String, AskFailure> {

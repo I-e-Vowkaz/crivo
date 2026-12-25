@@ -214,6 +214,12 @@ fn last_reviewed_sha(conn: &Connection, pr_id: i64) -> AppResult<Option<String>>
         .flatten())
 }
 
+/// A rodada mexe neste PR irmão? Rascunho e PR de fora só são revisados por clique, e o review que
+/// a pessoa pediu não pode ser cancelado nem publicado por aqui.
+fn automatic(conn: &Connection, pr_id: i64) -> AppResult<bool> {
+    Ok(conn.query_row("SELECT draft = 0 AND external = 0 FROM pull_requests WHERE id = ?1", [pr_id], |r| r.get(0))?)
+}
+
 /// Reviews em andamento dos PRs dados.
 fn running_runs(conn: &Connection, pr_ids: &[i64]) -> AppResult<Vec<String>> {
     let mut out = Vec::new();
@@ -366,7 +372,11 @@ pub async fn run(
             return Ok(Err(why));
         }
         let mut ids = vec![pr_id];
-        ids.extend(related::task_prs(&conn, &ev.repo.slug, &ev.branch, card.as_deref())?.iter().map(|p| p.id));
+        for p in related::task_prs(&conn, &ev.repo.slug, &ev.branch, card.as_deref())? {
+            if automatic(&conn, p.id)? {
+                ids.push(p.id);
+            }
+        }
         let running = running_runs(&conn, &ids)?;
         Ok(Ok((ids, running)))
     })();
@@ -629,6 +639,17 @@ mod tests {
             let e = Config::load(&conn).unwrap_err().to_string();
             assert!(e.contains("webhook.max_parallel"), "{bad}: {e}");
         }
+    }
+
+    #[test]
+    fn irmao_em_rascunho_ou_de_fora_fica_com_a_pessoa() {
+        let conn = crate::db::open_in_memory().unwrap();
+        seed(&conn);
+        assert!(automatic(&conn, 2).unwrap());
+        conn.execute("UPDATE pull_requests SET draft = 1 WHERE id = 2", []).unwrap();
+        assert!(!automatic(&conn, 2).unwrap());
+        conn.execute("UPDATE pull_requests SET draft = 0, external = 1 WHERE id = 2", []).unwrap();
+        assert!(!automatic(&conn, 2).unwrap());
     }
 
     /// O servidor roda o job com `tokio::spawn`: o futuro precisa ser `Send`. Só compila.
