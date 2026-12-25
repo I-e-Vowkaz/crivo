@@ -7,6 +7,9 @@
     "dev": "vite",
     "build": "vue-tsc --noEmit && vite build",
     "build:deb": "bash packaging/deb/build.sh",
+    "test": "node --test test/*.test.ts && python3 -I scripts/test_guards.py",
+    "assets": "node scripts/assets.ts",
+    "art": "node scripts/art.ts",
     "preview": "vite preview",
     "tauri": "tauri"
   },

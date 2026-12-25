@@ -5,11 +5,13 @@ import { openUrl } from "@tauri-apps/plugin-opener";
 import { marked } from "marked";
 import DOMPurify from "dompurify";
 import DiffView from "./DiffView.vue";
+import DeliveryReport from "./DeliveryReport.vue";
 import PipelineView from "./PipelineView.vue";
 import PrDiff from "./PrDiff.vue";
+import SieveScene from "./SieveScene.vue";
 import StepLog from "./StepLog.vue";
 import { panelWide, togglePanelWide } from "../panelWide";
-import { api, errorText, events, formatDate, type ChatMessage, type Finding, type FixComment, type Pr, type Run } from "../api";
+import { api, errorText, events, formatDate, type ChatMessage, type CriterionStatus, type Finding, type FixComment, type Pr, type Run } from "../api";
 
 const props = defineProps<{
   /** PR revisado; sem ele (branch local), o cabeçalho usa `heading` e `subtitle`. */
@@ -22,7 +24,7 @@ const props = defineProps<{
   /** Situação na correção de cada achado já enviado (seq → status do item). */
   fixState?: Record<number, FixComment["status"]>;
 }>();
-const emit = defineEmits<{ close: []; rerun: [runId: string]; fix: [seqs: number[]] }>();
+const emit = defineEmits<{ close: []; fix: [seqs: number[]] }>();
 
 const fixLabel: Record<FixComment["status"], string> = {
   new: "não analisado",
@@ -46,11 +48,9 @@ const diffOpened = ref(false);
 const flashSeq = ref<number | null>(null);
 const showRejected = ref(false);
 const selectedForPublish = ref<number[]>([]);
-const publishing = ref(false);
-const publishMessage = ref("");
-const publishedHere = ref<number[]>([]);
-/** Publicar só onde o Crivo escreve: no GitHub. O Bitbucket é só leitura. */
-const canPublish = computed(() => props.pr?.provider === "github" && run.value?.status === "completed");
+/** Pedir mudanças só existe no GitHub; no Bitbucket o app só comenta. */
+const canRequestChanges = computed(() => props.pr?.provider === "github" && run.value?.status === "completed");
+const canPublish = computed(() => run.value?.status === "completed" && run.value.pr_id !== null);
 const selectedText = computed(() => main.value.filter((f) => selectedForPublish.value.includes(f.seq)).map(findingText).join("\n\n---\n\n"));
 
 function togglePublish(seq: number) {
@@ -59,22 +59,6 @@ function togglePublish(seq: number) {
     : [...selectedForPublish.value, seq];
 }
 
-async function publish(requestChanges: boolean) {
-  if (!selectedForPublish.value.length) return;
-  if (!window.confirm(`Publicar ${selectedForPublish.value.length} achado(s) na PR?`)) return;
-  publishing.value = true;
-  publishMessage.value = "";
-  try {
-    const sent = await api.publishFindings(props.runId, selectedForPublish.value, requestChanges);
-    publishedHere.value.push(...sent.map((s) => s.seq));
-    selectedForPublish.value = [];
-    publishMessage.value = `${sent.length} achado(s) publicado(s).`;
-  } catch (e) {
-    error.value = errorText(e);
-  } finally {
-    publishing.value = false;
-  }
-}
 // ---- pedido de mudanças (rc-validator) ----
 /** Itens que entram no RC: bloqueantes primeiro. */
 const rcItems = computed(() =>
@@ -164,6 +148,18 @@ const categoryLabel: Record<string, string> = {
   teste: "teste",
 };
 
+/** Peneira do painel. Sem veredito quando o review falhou, ficou incompleto ou a auditoria não terminou. */
+const scene = computed(() => {
+  const r = run.value;
+  if (r?.status === "running") return "reviewing";
+  if (r?.status !== "completed" || r.warning) return null;
+  if (main.value.length) return "rejected";
+  return r.audit_status === "completed" || r.audit_status === "not_needed" ? "approved" : null;
+});
+const sceneText = computed(() =>
+  scene.value === "rejected" ? `Ficou na peneira: ${main.value.length} achado(s) para olhar.` : undefined,
+);
+
 /** Falsos positivos do Opus: ficam na lista, riscados e com o carimbo, em vez de sumir. */
 const falsePositives = computed(() =>
   (run.value?.findings ?? []).filter((f) => f.kind !== "melhoria" && f.validation === "ok" && f.audit_decision === "falso_positivo"),
@@ -185,6 +181,14 @@ function stamp(f: Finding): { text: string; tone: string } | null {
       return null;
   }
 }
+/** Selo da situação de um critério do card, no mesmo tom do veredito do Opus. */
+const criterionStamp: Record<CriterionStatus, { text: string; tone: string }> = {
+  atendido: { text: "Atendido", tone: "ok" },
+  parcial: { text: "Parcial", tone: "mid" },
+  nao_atendido: { text: "Não atendido", tone: "al" },
+  nao_verificavel: { text: "Não verificável", tone: "mid" },
+};
+const findingSeq = (id: string) => Number(id.replace(/^F/, ""));
 /** Sugestão da melhoria como diff (sem código novo numa de desempenho ou teste, a correção está na descrição). */
 const diffOf = (f: Finding) =>
   f.existing_code === null || ((f.category === "desempenho" || f.category === "teste") && !f.improved_code)
@@ -192,6 +196,41 @@ const diffOf = (f: Finding) =>
     : { file: f.file ?? "", line: f.line ?? 0, end_line: f.end_line ?? f.line ?? 0, existing_code: f.existing_code, improved_code: f.improved_code ?? "" };
 
 const copied = ref("");
+
+/** Achados já publicados no PR: seq → link (pode faltar). */
+const published = ref<Record<number, string | null>>({});
+const isPublished = (f: Finding) => f.seq in published.value;
+const posting = ref(false);
+const postNote = ref("");
+async function loadPublished() {
+  try {
+    published.value = await api.reviewPublished(props.runId);
+  } catch {
+    published.value = {};
+  }
+}
+async function publish(seqs: number[], requestChanges = false) {
+  if (posting.value || !seqs.length) return;
+  const what = requestChanges ? "Pedir mudanças no PR com" : "Publicar no PR";
+  if (!window.confirm(`${what} ${seqs.length} achado(s)?`)) return;
+  posting.value = true;
+  postNote.value = "";
+  error.value = "";
+  try {
+    const r = await api.reviewPublish(props.runId, seqs, requestChanges);
+    await loadPublished();
+    selectedForPublish.value = [];
+    const parts = [`${r.posted.length} comentário(s) publicado(s) no PR`];
+    if (r.already.length) parts.push(`${r.already.length} já estavam`);
+    if (r.failed.length) parts.push(`${r.failed.length} falharam: ${r.failed.map(([n, w]) => `F${n} (${w})`).join("; ")}`);
+    postNote.value = parts.join(" · ");
+  } catch (e) {
+    error.value = errorText(e);
+  } finally {
+    posting.value = false;
+  }
+}
+const unpublished = (list: Finding[]) => list.filter((f) => !isPublished(f)).map((f) => f.seq);
 
 // ---- chat ----
 const chat = ref<ChatMessage[]>([]);
@@ -285,36 +324,6 @@ const suggestions = computed(() => {
   return s;
 });
 
-const checkoutBusy = ref(false);
-const checkoutDone = ref("");
-
-/** Checkout do PR indicado no alerta do navegador (o próprio ou o do outro lado do card). */
-async function checkoutFromAlert() {
-  if (!run.value?.browser_checkout_pr_id) return;
-  checkoutBusy.value = true;
-  error.value = "";
-  try {
-    const r = await api.checkoutPr(run.value.browser_checkout_pr_id);
-    checkoutDone.value = r.at_pr_commit
-      ? `${r.repo} agora está em ${r.branch} (${r.head.slice(0, 10)}).`
-      : `${r.repo} está em ${r.branch} (${r.head.slice(0, 10)}), mas não no commit que o app conhece; clique em Atualizar na lista.`;
-  } catch (e) {
-    error.value = errorText(e);
-  } finally {
-    checkoutBusy.value = false;
-  }
-}
-
-async function rerun() {
-  if (!run.value) return;
-  try {
-    const r = run.value;
-    emit("rerun", r.pr_id !== null ? await api.reviewStart(r.pr_id) : await api.reviewStartBranch(r.repo_slug ?? "", r.branch ?? ""));
-  } catch (e) {
-    error.value = errorText(e);
-  }
-}
-
 /** Texto pronto para colar (ex.: comentário no PR): o bloco no formato do branch-reviewer. */
 function findingText(f: Finding) {
   if (f.markdown?.trim()) return f.markdown.trim();
@@ -337,25 +346,22 @@ async function copy(text: string, what: string) {
 /** Achados ainda fora da correção (ou cuja correção falhou). */
 const toFix = (list: Finding[]) => list.filter((f) => !props.fixState?.[f.seq] || props.fixState[f.seq] === "failed").map((f) => f.seq);
 
-const copyAll = () => copy(main.value.map(findingText).join("\n\n---\n\n"), "todos");
-const copyAllImprovements = () => copy(improvements.value.map(findingText).join("\n\n---\n\n"), "melhorias");
-
-const testLabel: Record<string, string> = {
-  aprovado: "aprovado",
-  reprovado: "reprovado",
-  bloqueado: "bloqueado",
-  nao_executado: "não executado",
-};
-const browserLabel: Record<string, string> = {
-  blocked: "não rodou",
-  running: "rodando",
-  completed: "concluído",
-  failed: "falhou",
-  cancelled: "cancelado",
-};
+/** Copia no formato do comentário do PR; se o backend falhar, cai no texto do branch-reviewer. */
+async function copyFindings(list: Finding[], what: string) {
+  let text: string;
+  try {
+    text = (await api.reviewCommentText(props.runId, list.map((f) => f.seq))).join("\n\n---\n\n");
+  } catch {
+    text = list.map(findingText).join("\n\n---\n\n");
+  }
+  await copy(text, what);
+}
+const copyAll = () => copyFindings(main.value, "todos");
+const copyAllImprovements = () => copyFindings(improvements.value, "melhorias");
 
 onMounted(async () => {
   await load();
+  await loadPublished();
   await loadChat();
   // pergunta ainda em andamento: reabre direto na conversa (só se a aba existe; sem o run, o painel ficaria vazio)
   if (chatBusy.value && run.value && run.value.status !== "running") openChat();
@@ -427,9 +433,54 @@ watch(() => props.runId, load);
           <button v-if="run.status === 'running'" class="secondary" @click="cancel">Cancelar</button>
         </div>
         <p v-if="run.error" class="msg error">{{ run.error }}</p>
+        <p v-if="postNote" class="msg ok">{{ postNote }}</p>
         <p v-if="run.warning" class="msg warn">Aviso: {{ run.warning }}</p>
+        <SieveScene v-if="scene" :scene="scene" :text="sceneText" />
         <PipelineView :run="run" />
         <StepLog v-if="run.status === 'running'" :run="run" />
+
+        <DeliveryReport
+          v-if="run.status !== 'running' && (run.delivery || run.risks.length)"
+          :run="run"
+          :copied="copied === 'relato'"
+          @copy="copy(run.delivery_text ?? '', 'relato')"
+          @go="goFinding"
+        />
+
+        <template v-if="run.status !== 'running' && run.card_check">
+          <h3 class="with-action">
+            <span>Critérios do card ({{ run.card_check.criteria.length }})</span>
+          </h3>
+          <h3 class="sub">
+            <span class="muted small">— o que o card pede e onde o PR entrega, conferido no código (Sonnet); não são achados</span>
+          </h3>
+          <p v-if="run.card_check.status === 'failed'" class="msg warn">A conferência dos critérios falhou; veja o log.</p>
+          <p v-else-if="!run.card_check.criteria.length" class="muted small">Nenhum critério conferido.</p>
+          <table v-else class="usage-table">
+            <thead>
+              <tr><th>Critério</th><th>Situação</th><th>Evidência</th></tr>
+            </thead>
+            <tbody>
+              <tr v-for="(c, i) in run.card_check.criteria" :key="i">
+                <td>{{ c.criterion }}</td>
+                <td><span :class="['stamp', criterionStamp[c.status].tone]">{{ criterionStamp[c.status].text }}</span></td>
+                <td>
+                  {{ c.evidence }}
+                  <span v-if="c.refs.length" class="muted">
+                    <template v-for="(r, j) in c.refs" :key="j"><code>{{ r.file }}:{{ r.line }}</code>{{ j < c.refs.length - 1 ? " " : "" }}</template>
+                  </span>
+                  <template v-if="c.findings.length">
+                    · ver
+                    <template v-for="(id, j) in c.findings" :key="id"><button class="link" @click="goFinding(findingSeq(id))">{{ id }}</button>{{ j < c.findings.length - 1 ? ", " : "" }}</template>
+                  </template>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+          <p v-if="run.card_check.status === 'completed' && run.card_check.note" class="muted small">
+            Não conferido: {{ run.card_check.note }}
+          </p>
+        </template>
 
         <template v-if="run.status !== 'running'">
           <h3 class="with-action">
@@ -437,6 +488,15 @@ watch(() => props.runId, load);
             <span class="head-actions">
               <button v-if="main.length" class="secondary small-btn" @click="copyAll">
                 {{ copied === "todos" ? "Copiado ✓" : "Copiar todos" }}
+              </button>
+              <button
+                v-if="canPublish && unpublished(main).length"
+                class="small-btn"
+                :disabled="posting"
+                title="Publica os achados como comentários no PR (no Bitbucket, o token precisa do escopo write:pullrequest)"
+                @click="publish(unpublished(main))"
+              >
+                {{ posting ? "Publicando…" : `Publicar no PR (${unpublished(main).length})` }}
               </button>
               <button v-if="fixable && toFix(main).length" class="small-btn" @click="emit('fix', toFix(main))">
                 Corrigir todos ({{ toFix(main).length }})
@@ -448,7 +508,7 @@ watch(() => props.runId, load);
             <span v-else-if="run.audit_status === 'not_needed'" class="muted small">— Opus não acionado (sem bugs válidos)</span>
             <span v-else-if="run.audit_status === 'failed'" class="muted small">— auditoria do Opus falhou</span>
           </h3>
-          <p v-if="run.status === 'completed' && !main.length && !run.warning" class="msg ok">Nenhum bug encontrado.</p>
+          <p v-if="run.status === 'completed' && !main.length && !run.warning && !scene" class="msg ok">Nenhum bug encontrado.</p>
           <div v-if="pr && run.status === 'completed' && run.rc_status" class="card">
             <strong>Pedido de mudanças</strong>
             <template v-if="run.rc_status === 'completed'">
@@ -489,23 +549,29 @@ watch(() => props.runId, load);
             <p v-else-if="run.rc_status === 'failed'" class="msg warn">O agente do pedido de mudanças falhou; use a seleção manual abaixo.</p>
             <p v-else class="muted small">O agente não terminou ({{ run.rc_status }}); use a seleção manual abaixo.</p>
           </div>
-          <div v-if="canPublish && main.length" class="card">
-            <strong>Publicar achados na PR</strong>
-            <p class="muted small">Selecione os achados abaixo. Confira o texto antes de enviar; o Crivo verifica novamente o commit da PR.</p>
-            <pre v-if="selectedForPublish.length" class="suggestion">{{ selectedText }}</pre>
-            <button :disabled="publishing || !selectedForPublish.length" @click="publish(false)">Publicar comentário</button>
-            <button class="secondary" :disabled="publishing || !selectedForPublish.length" @click="publish(true)">Pedir mudanças</button>
-            <p v-if="publishMessage" class="msg ok">{{ publishMessage }}</p>
+          <div v-if="canRequestChanges && selectedForPublish.length" class="card">
+            <strong>Achados selecionados ({{ selectedForPublish.length }})</strong>
+            <p class="muted small">Confira o texto antes de enviar; o Crivo verifica de novo o commit do PR.</p>
+            <pre class="suggestion">{{ selectedText }}</pre>
+            <button :disabled="posting" @click="publish(selectedForPublish)">Publicar comentário</button>
+            <button class="secondary" :disabled="posting" @click="publish(selectedForPublish, true)">Pedir mudanças</button>
           </div>
 
           <article v-for="f in main" :id="`finding-${f.seq}`" :key="f.seq" :class="['finding', { flash: flashSeq === f.seq }]">
             <div class="finding-head">
               <span :class="['sev', effectiveSeverity(f)]">{{ effectiveSeverity(f) }}</span>
               <strong>{{ f.title }}</strong>
-              <label v-if="canPublish" class="small"><input type="checkbox" :checked="selectedForPublish.includes(f.seq)" :disabled="publishedHere.includes(f.seq)" @change="togglePublish(f.seq)" /> {{ publishedHere.includes(f.seq) ? "Publicado" : "Publicar" }}</label>
-              <button class="secondary small-btn push" @click="copy(findingText(f), `F${f.seq}`)">
+              <label v-if="canRequestChanges && !isPublished(f)" class="check small">
+                <input type="checkbox" :checked="selectedForPublish.includes(f.seq)" @change="togglePublish(f.seq)" /> Selecionar
+              </label>
+              <button class="secondary small-btn push" @click="copyFindings([f], `F${f.seq}`)">
                 {{ copied === `F${f.seq}` ? "Copiado ✓" : "Copiar" }}
               </button>
+              <template v-if="canPublish">
+                <a v-if="published[f.seq]" href="#" class="badge" @click.prevent="openUrl(published[f.seq]!)">no PR ✓</a>
+                <span v-else-if="isPublished(f)" class="badge">no PR ✓</span>
+                <button v-else class="secondary small-btn" :disabled="posting" @click="publish([f.seq])">Publicar</button>
+              </template>
               <template v-if="fixable">
                 <span v-if="fixState?.[f.seq] && fixState[f.seq] !== 'failed'" class="badge">{{ fixLabel[fixState[f.seq]] }}</span>
                 <button v-else class="small-btn" @click="emit('fix', [f.seq])">Corrigir</button>
@@ -543,11 +609,38 @@ watch(() => props.runId, load);
             </div>
           </article>
 
+          <template v-if="run.resolved.length">
+            <h3 class="with-action">
+              <span>Corrigidos desde o review anterior ({{ run.resolved.length }})</span>
+            </h3>
+            <h3 class="sub">
+              <span class="muted small">— achados de reviews anteriores que este não repete, com o código em outro commit</span>
+            </h3>
+            <article v-for="f in run.resolved" :key="`${f.from_run_id}-${f.seq}`" class="finding fp resolved">
+              <div class="finding-head">
+                <span :class="['sev', effectiveSeverity(f)]">{{ f.kind === "melhoria" ? "melhoria" : effectiveSeverity(f) }}</span>
+                <strong>{{ f.title }}</strong>
+                <span class="stamp ok push">Corrigido</span>
+              </div>
+              <div class="muted small">
+                <code>{{ f.file }}:{{ f.line }}</code> · {{ f.project }} · review de {{ formatDate(f.from_started_at) }}
+              </div>
+            </article>
+          </template>
+
           <h3 class="with-action">
             <span>Melhorias de código ({{ improvements.length }})</span>
             <span class="head-actions">
               <button v-if="improvements.length" class="secondary small-btn" @click="copyAllImprovements">
                 {{ copied === "melhorias" ? "Copiado ✓" : "Copiar todas" }}
+              </button>
+              <button
+                v-if="canPublish && unpublished(improvements).length"
+                class="small-btn"
+                :disabled="posting"
+                @click="publish(unpublished(improvements))"
+              >
+                {{ posting ? "Publicando…" : `Publicar no PR (${unpublished(improvements).length})` }}
               </button>
               <button v-if="fixable && toFix(improvements).length" class="small-btn" @click="emit('fix', toFix(improvements))">
                 Corrigir todas ({{ toFix(improvements).length }})
@@ -564,9 +657,14 @@ watch(() => props.runId, load);
             <div class="finding-head">
               <span class="sev melhoria">{{ categoryLabel[f.category ?? ""] ?? "melhoria" }}</span>
               <strong>{{ f.title }}</strong>
-              <button class="secondary small-btn push" @click="copy(findingText(f), `F${f.seq}`)">
+              <button class="secondary small-btn push" @click="copyFindings([f], `F${f.seq}`)">
                 {{ copied === `F${f.seq}` ? "Copiado ✓" : "Copiar" }}
               </button>
+              <template v-if="canPublish">
+                <a v-if="published[f.seq]" href="#" class="badge" @click.prevent="openUrl(published[f.seq]!)">no PR ✓</a>
+                <span v-else-if="isPublished(f)" class="badge">no PR ✓</span>
+                <button v-else class="secondary small-btn" :disabled="posting" @click="publish([f.seq])">Publicar</button>
+              </template>
               <template v-if="fixable">
                 <span v-if="fixState?.[f.seq] && fixState[f.seq] !== 'failed'" class="badge">{{ fixLabel[fixState[f.seq]] }}</span>
                 <button v-else class="small-btn" @click="emit('fix', [f.seq])">Corrigir</button>
@@ -610,39 +708,6 @@ watch(() => props.runId, load);
               </li>
             </ul>
           </div>
-        </template>
-
-        <template v-if="run.browser_status">
-          <h3>
-            Testes no navegador
-            <span :class="['badge', run.browser_status]">{{ browserLabel[run.browser_status] }}</span>
-          </h3>
-          <div v-if="run.browser_note" :class="['small', run.browser_status === 'blocked' ? 'msg warn' : 'muted']">
-            {{ run.browser_note }}
-            <div v-if="run.browser_status === 'blocked' && run.browser_checkout_pr_id" class="alert-actions">
-              <button v-if="!checkoutDone" class="small-btn" :disabled="checkoutBusy" @click="checkoutFromAlert">
-                {{ checkoutBusy ? "Trocando…" : `Checkout ${run.browser_checkout_label ?? ""}` }}
-              </button>
-              <template v-else>
-                <span>{{ checkoutDone }}</span>
-                <button class="small-btn" @click="rerun">Revisar de novo</button>
-              </template>
-            </div>
-          </div>
-          <article v-for="t in run.browser_tests" :key="t.seq" class="finding">
-            <div class="finding-head">
-              <span :class="['tstat', t.status]">{{ testLabel[t.status] }}</span>
-              <strong>{{ t.title }}</strong>
-              <span v-if="t.finding_ref" class="muted small">(achado {{ t.finding_ref }})</span>
-            </div>
-            <div class="muted small"><code>{{ t.url }}</code></div>
-            <ol v-if="t.actions.length" class="steps small">
-              <li v-for="(a, i) in t.actions" :key="i">{{ a }}</li>
-            </ol>
-            <p class="small"><em>Esperado:</em> {{ t.expected }}</p>
-            <p class="small"><em>Observado:</em> {{ t.observed }}</p>
-            <p v-if="t.evidence" class="small muted"><em>Evidência:</em> {{ t.evidence }}</p>
-          </article>
         </template>
 
         <template v-if="run.status !== 'running'">

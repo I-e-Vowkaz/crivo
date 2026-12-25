@@ -1,0 +1,141 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Crivo: a peneira de pull requests</title>
+<meta name="description" content="Review de PRs do GitHub e do Bitbucket com agentes do Claude Code, no seu computador.">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 8 8'%3E%3Cpath fill='%23b7ff2e' d='M0 0h8v8H0z'/%3E%3Cpath fill='%230c0e08' d='M1 1h2v2H1zM5 1h2v2H5zM1 5h2v2H1zM5 5h2v2H5z'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="tokens.css">
+<style>
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--text); font: 15px/24px var(--mono); }
+main, footer { max-width: 960px; margin: 0 auto; padding: 0 20px; }
+a { color: var(--accent); text-underline-offset: 3px; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+h1 { margin: 40px 0 8px; font-size: 26px; line-height: 34px; text-wrap: balance; }
+h1::before { content: '> ' / ''; color: var(--accent); }
+h2 { display: flex; gap: 1ch; margin: 64px 0 16px; font-size: 16px; white-space: nowrap; overflow: hidden; }
+h2::before { content: '--' / ''; color: var(--faint); }
+h2::after { content: '' / ''; flex: 1; align-self: center; border-top: 1px dashed var(--border-strong); }
+h3 { margin: 28px 0 8px; font-size: 15px; }
+p, ul, ol { max-width: 76ch; margin: 0 0 14px; }
+ul, ol { padding-left: 3ch; }
+li { margin-bottom: 6px; }
+pre { margin: 14px 0; padding: 12px 16px; border: 1px solid var(--border-strong); background: var(--card); overflow-x: auto; font: inherit; }
+code { font: inherit; color: var(--accent); overflow-wrap: anywhere; }
+pre code { color: var(--text); overflow-wrap: normal; }
+.scene { display: grid; justify-items: center; gap: 10px; margin: 32px 0 0; padding: 24px 12px 16px; border: 1px solid var(--border); background: var(--sunken); }
+canvas { width: min(100%, 624px); aspect-ratio: 48 / 18; font-family: var(--mono); }
+.scene p { min-height: 48px; margin: 0; color: var(--muted); text-align: center; }
+.buttons, .links { display: flex; flex-wrap: wrap; justify-content: center; gap: 4px 16px; }
+.links { justify-content: flex-start; margin: 20px 0 0; }
+.buttons button, .links a { padding: 4px 0; border: 0; background: none; color: var(--muted); font: inherit; text-decoration: none; cursor: pointer; }
+.links a { color: var(--accent); }
+.buttons button::before, .links a::before { content: '[ ' / ''; }
+.buttons button::after, .links a::after { content: ' ]' / ''; }
+.buttons button:hover, .links a:hover, .buttons button[aria-pressed="true"] { color: var(--accent); }
+.links a:hover { background: var(--accent); color: var(--on-accent); }
+.table { margin-bottom: 14px; overflow-x: auto; }
+table { width: 100%; border-collapse: collapse; }
+th, td { padding: 8px 12px 8px 0; border-bottom: 1px solid var(--border); text-align: left; vertical-align: top; }
+th { color: var(--muted); font-weight: 400; }
+.note { padding: 10px 14px; border-left: 3px solid var(--alert); background: var(--alert-soft); }
+footer { margin-top: 64px; padding-bottom: 48px; color: var(--muted); }
+</style>
+</head>
+<body>
+<main>
+  <h1>Crivo: PR cai, bug fica, código bom passa.</h1>
+  <p>O Crivo revisa pull requests do GitHub e do Bitbucket com agentes do Claude Code, no seu computador ou num servidor seu. Cada bug apontado é conferido no código por outro agente antes de chegar a você.</p>
+  <p class="links"><a href="#instalar">Instalar</a><a href="#webhook">Webhook</a><a href="https://github.com/I-e-Vowkaz/crivo">Código no GitHub</a></p>
+
+  <div class="scene">
+    <canvas aria-hidden="true"></canvas>
+    <p id="message">Peneirando...</p>
+    <div class="buttons" role="group" aria-label="Estado da peneira">
+      <button type="button" data-scene="loading" aria-pressed="false">carregando</button>
+      <button type="button" data-scene="reviewing" aria-pressed="true">em review</button>
+      <button type="button" data-scene="approved" aria-pressed="false">aprovado</button>
+      <button type="button" data-scene="rejected" aria-pressed="false">reprovado</button>
+    </div>
+  </div>
+
+  <h2 id="como">Como funciona</h2>
+  <ol>
+    <li>O app baixa o commit exato do PR numa pasta separada. O seu checkout não é tocado.</li>
+    <li>O Sonnet revisa o código. Se houver, usa o card do Jira ou a issue como especificação.</li>
+    <li>O Haiku procura complexidade desnecessária, e um juiz dá nota a cada melhoria.</li>
+    <li>O Opus confere cada bug no código e derruba os falsos positivos.</li>
+    <li>Você escolhe o que publicar no PR.</li>
+  </ol>
+
+  <h3>Dois jeitos de usar</h3>
+  <div class="table"><table>
+    <thead><tr><th></th><th>No app</th><th>No servidor (<code>serve</code>)</th></tr></thead>
+    <tbody>
+      <tr><th>Quais PRs</th><td>os da sua conta ou todos, você escolhe</td><td>todos os PRs abertos dos repositórios cadastrados</td></tr>
+      <tr><th>Quando revisa</th><td>no clique, ou pelo webhook com o app aberto</td><td>quando o PR é aberto, reaberto ou recebe commits</td></tr>
+      <tr><th>Publicação</th><td>só depois que você confirma, a não ser que ligue a automática</td><td>automática, só como comentário</td></tr>
+    </tbody>
+  </table></div>
+  <p>Pedir mudanças, que bloqueia o merge no GitHub, sempre depende de um clique seu.</p>
+
+  <h2 id="instalar">Instalar</h2>
+  <p>Você precisa de Linux, git, Node 22 ou mais novo, Rust, WebKitGTK 4.1 e do <a href="https://claude.com/claude-code">Claude Code</a>; o login dá para fazer pelo próprio app. O instalador confere o que falta e mostra o comando para instalar.</p>
+  <pre><code>curl -fsSL https://raw.githubusercontent.com/I-e-Vowkaz/crivo/main/install.sh | sh</code></pre>
+  <p>Ele compila o app e instala tudo em <code>~/.local</code>, sem sudo. Para atualizar, rode o mesmo comando: suas configurações ficam como estão.</p>
+  <p>Depois, abra o Crivo pelo menu e preencha as Configurações: repositórios, pasta dos clones e a credencial do GitHub ou do Bitbucket. Num servidor sem tela, faça o mesmo pelo terminal:</p>
+  <pre><code>pr-review-orchestrator configure --github-repos minha-org/meu-repo --github-auth gh \
+  --repos-root ~/Projects --scope all</code></pre>
+
+  <h2 id="webhook">Webhook</h2>
+  <p>Com o webhook, o provedor avisa o Crivo e o review começa sozinho, em segundo plano. Commit já revisado não é revisado de novo, e repositório não cadastrado é ignorado.</p>
+  <h3>1. Ligue o receptor</h3>
+  <p>No app, em Configurações, seção Webhook: clique em Gerar, depois em Salvar e copiar, marque a opção de receber webhooks e salve. No servidor, o instalador já cria o segredo em <code>~/.config/crivo/serve.env</code>. Falta ligar o serviço:</p>
+  <pre><code>systemctl --user enable --now crivo-serve</code></pre>
+  <h3>2. Dê a ele um endereço HTTPS</h3>
+  <p>O receptor ouve em <code>127.0.0.1:8377</code>, que a internet não alcança. Um túnel resolve sem abrir porta no roteador:</p>
+  <pre><code>tailscale funnel 8377                             # endereço fixo
+cloudflared tunnel --url http://127.0.0.1:8377    # endereço temporário, para testar</code></pre>
+  <p>Num servidor com domínio, use um proxy com HTTPS que repasse só <code>/webhook</code>.</p>
+  <h3>3. Cadastre no provedor</h3>
+  <div class="table"><table>
+    <thead><tr><th></th><th>GitHub</th><th>Bitbucket</th></tr></thead>
+    <tbody>
+      <tr><th>Onde</th><td>Settings, Webhooks, Add webhook</td><td>Repository settings, Webhooks, Add webhook</td></tr>
+      <tr><th>URL</th><td colspan="2"><code>https://seu-endereco/webhook</code></td></tr>
+      <tr><th>Segredo</th><td colspan="2">o mesmo que você salvou no Crivo</td></tr>
+      <tr><th>Formato</th><td><code>application/json</code></td><td>padrão</td></tr>
+      <tr><th>Eventos</th><td>Pull requests, Issue comments, Pull request review comments</td><td>Pull request: Created, Updated, Merged, Declined, Comment created</td></tr>
+    </tbody>
+  </table></div>
+
+  <h2 id="seguranca">Segurança</h2>
+  <ul>
+    <li>Toda chamada ao webhook precisa da assinatura HMAC-SHA256 do segredo. Sem ela, a resposta é 401 e nada roda.</li>
+    <li>O conteúdo do PR é tratado como dado. Os agentes não rodam o código, só usam comandos de leitura e só leem a pasta do review e o clone do repositório.</li>
+    <li>Os agentes não recebem os tokens, que ficam no cofre do sistema ou num arquivo só seu.</li>
+    <li>Antes de publicar, o app mascara os segredos que conhece e segura o achado que pareça ter uma credencial.</li>
+  </ul>
+  <p class="note">Em repositório público, qualquer pessoa pode abrir um PR, e cada review gasta o seu plano do Claude. No modo servidor, cadastre só repositórios em que você confia em quem abre PRs.</p>
+</main>
+<footer>
+  <p>Crivo é software livre, com licença <a href="https://github.com/I-e-Vowkaz/crivo/blob/main/LICENSE">MIT</a>. Tem um agente? Dê a ele o <a href="https://github.com/I-e-Vowkaz/crivo/blob/main/docs/agent.md">manual para agentes</a>.</p>
+</footer>
+<script type="module">
+import { play } from './art.js'
+const canvas = document.querySelector('canvas')
+const line = document.querySelector('#message')
+const buttons = [...document.querySelectorAll('[data-scene]')]
+let stop
+function show(scene) {
+  stop?.()
+  stop = play(canvas, scene, (text) => { if (line.textContent !== text) line.textContent = text })
+  for (const b of buttons) b.setAttribute('aria-pressed', String(b.dataset.scene === scene))
+}
+for (const b of buttons) b.addEventListener('click', () => show(b.dataset.scene))
+show('reviewing')
+</script>
+</body>
+</html>

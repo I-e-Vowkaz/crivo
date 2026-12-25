@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, reactive, ref } from "vue";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { api, cardUrl, errorText, events, formatDate, type FixSummary, type LocalBranch, type LocalProject } from "../api";
+import { api, cardUrl, errorText, events, formatDate, taskNotice, type FixSummary, type LocalBranch, type LocalProject } from "../api";
 import BranchPanel from "./BranchPanel.vue";
 
 const PAGE = 10;
@@ -74,9 +74,11 @@ async function review(slug: string, b: LocalBranch, force = false) {
     return;
   }
   confirmRepeat.value = null;
+  notice.value = "";
   starting.value = `${slug}/${b.name}`;
   try {
-    await api.reviewStartBranch(slug, b.name);
+    // a branch e os outros repositórios da mesma task, cada um com o próprio review
+    notice.value = taskNotice(await api.reviewStartBranchTask(slug, b.name));
     open.value = { slug, name: b.name };
     await load();
   } catch (e) {
@@ -226,6 +228,7 @@ onUnmounted(() => {
       :branch="openBranch.branch"
       @close="open = null"
       @changed="load"
+      @started="(text) => (notice = text)"
     />
   </div>
 </template>

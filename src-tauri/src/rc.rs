@@ -1,6 +1,6 @@
 //! Envio do pedido de mudanças (RC) que o agente `rc-validator` montou no fim do review.
 //!
-//! Só onde o Crivo escreve (GitHub, `Provider::publish`): um review com um comentário por linha e o resumo do agente no corpo. Com algum item
+//! Só no GitHub (`Provider::publish`): um review com um comentário por linha e o resumo do agente no corpo. Com algum item
 //! bloqueante o evento é `REQUEST_CHANGES`; só com sugestões, `COMMENT`. O revisor pode tirar itens
 //! antes de enviar (`skip`). Nada sai sem o clique do revisor.
 use rusqlite::{Connection, OptionalExtension, params};
@@ -51,7 +51,10 @@ fn item_text(decision: &str, body: &str) -> String {
 
 /// Monta o review a partir do que o agente decidiu. Erro quando não há o que enviar.
 fn plan(conn: &Connection, run_id: &str, skip: &[i64]) -> AppResult<Plan> {
-    let (repo, number, sha) = crate::publish::writable_target(conn, run_id)?;
+    let (repo, number, sha) = crate::review::publish::target(conn, run_id)?;
+    if !repo.kind.can_request_changes() {
+        return Err(AppError::Invalid(format!("o Crivo não pede mudanças no {}, só comenta", repo.kind.name())));
+    }
     let (rc_status, summary): (Option<String>, Option<String>) =
         conn.query_row("SELECT rc_status, rc_summary FROM review_runs WHERE id = ?1", [run_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
     if rc_status.as_deref() != Some("completed") {
@@ -101,6 +104,18 @@ fn plan(conn: &Connection, run_id: &str, skip: &[i64]) -> AppResult<Plan> {
     Ok(Plan { repo, number, sha, event: if blocking { "REQUEST_CHANGES" } else { "COMMENT" }, body, inline, seqs, marker })
 }
 
+/// A mesma checagem dos achados publicados: segredo conhecido vira `***`, e texto com cara de
+/// credencial cancela o envio.
+fn redact(plan: &mut Plan, secrets: &[String]) -> AppResult<()> {
+    let refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
+    let clean = |t: &str| crate::review::redact_outgoing(t, &refs).map_err(AppError::Invalid);
+    plan.body = clean(&plan.body)?;
+    for c in &mut plan.inline {
+        c["body"] = json!(clean(c["body"].as_str().unwrap_or(""))?);
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn send_request_changes(state: State<'_, AppState>, run_id: String, skip: Vec<i64>) -> AppResult<RcSent> {
     let _lock = state.publish_lock.lock().await;
@@ -117,6 +132,10 @@ pub async fn send_request_changes(state: State<'_, AppState>, run_id: String, sk
     }
     // confere PR aberta e no commit revisado, e reaproveita um envio anterior com o mesmo marcador
     let provider = Provider::connect(plan.repo.kind, &state.db, state.secrets.as_ref()).await?;
+    let mut plan = plan;
+    let mut secrets = crate::review::outgoing::outgoing_secrets(state.secrets.as_ref())?;
+    secrets.extend(provider.token().map(str::to_owned));
+    redact(&mut plan, &secrets)?;
     let (remote, url) = provider
         .publish(&plan.repo, plan.number, &plan.sha, &plan.body, &plan.marker, &plan.inline, plan.event == "REQUEST_CHANGES")
         .await?;
@@ -181,6 +200,16 @@ mod tests {
     }
 
     #[test]
+    fn segredo_nao_sai_no_pedido() {
+        let mut p = plan(&seed("github", "completed"), "r1", &[]).unwrap();
+        p.inline[0]["body"] = json!("vazou tok-secreto-123456");
+        redact(&mut p, &["tok-secreto-123456".into()]).unwrap();
+        assert_eq!(p.inline[0]["body"], "vazou ***");
+        p.body = "AKIAIOSFODNN7EXAMPLE".into();
+        assert!(redact(&mut p, &[]).is_err());
+    }
+
+    #[test]
     fn so_sugestoes_vira_comentario() {
         let p = plan(&seed("github", "completed"), "r1", &[2, 4]).unwrap();
         assert_eq!(p.event, "COMMENT");
@@ -195,7 +224,7 @@ mod tests {
 
     #[test]
     fn so_github_e_so_com_rc_montado() {
-        assert_eq!(plan(&seed("bitbucket", "completed"), "r1", &[]).unwrap_err().to_string(), "o Crivo não escreve no Bitbucket");
+        assert_eq!(plan(&seed("bitbucket", "completed"), "r1", &[]).unwrap_err().to_string(), "o Crivo não pede mudanças no Bitbucket, só comenta");
         assert_eq!(plan(&seed("github", "failed"), "r1", &[]).unwrap_err().to_string(), "este review não tem pedido de mudanças montado");
     }
 }

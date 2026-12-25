@@ -12,7 +12,7 @@
   "app": {
     "windows": [
       {
-        "title": "PR Review Orchestrator",
+        "title": "Crivo",
         "width": 1200,
         "height": 800,
         "minWidth": 720,
@@ -36,10 +36,11 @@
       "icons/icon.ico"
     ],
     "resources": {
-      "../claude/": "claude/"
+      "../claude/": "claude/",
+      "../packaging/claude-skill/": "claude/skills/"
     },
     "publisher": "Vowkaz",
     "category": "DeveloperTool",
-    "shortDescription": "Review de PRs do Bitbucket com agentes Claude Code"
+    "shortDescription": "Review de PRs do Bitbucket e do GitHub com agentes Claude Code"
   }
 }

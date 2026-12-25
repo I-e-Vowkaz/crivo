@@ -17,6 +17,7 @@ use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 
+use crate::claude_login;
 use crate::error::{AppError, AppResult};
 use crate::proc::{self, First};
 
@@ -342,7 +343,7 @@ fn describe(ev: &Value, agents: &mut Agents) -> Vec<String> {
 }
 
 /// Ferramentas que deixam o `claude -p` vivo depois do resultado, esperando um horário
-/// ou um evento. Caso BID-1632 (2026-11-27): o Sonnet chamou `ScheduleWakeup` de 1200 s
+/// ou um evento. Caso PROJ-1632 (2026-11-27): o Sonnet chamou `ScheduleWakeup` de 1200 s
 /// como "fallback" do `branch-reviewer`, e o review ficou parado 20 min depois de entregar
 /// os achados. Elas não pedem permissão, então o `--allowedTools` não as barra.
 const KEEP_ALIVE_TOOLS: [&str; 6] = ["ScheduleWakeup", "CronCreate", "CronDelete", "CronList", "Monitor", "RemoteTrigger"];
@@ -474,8 +475,15 @@ async fn run_with(bin: &Path, spec: Spec, ctl: Arc<RunCtl>, on_line: impl Fn(Str
     let subagents = agents.names.into_values().collect();
     let limit = if status == Status::Failed {
         let said = result.as_ref().and_then(|r| r.get("result")).and_then(Value::as_str).unwrap_or("");
-        detect_limit(&format!("{said}\n{stderr_tail}"))
+        let text = format!("{said}\n{stderr_tail}");
+        if claude_login::says_signed_out(&text) {
+            claude_login::note_run(true);
+        }
+        detect_limit(&text)
     } else {
+        if status == Status::Completed {
+            claude_login::note_run(false);
+        }
         None
     };
     Ok(Outcome { limit, status, result, exit_code: exit, stderr_tail, subagents })
@@ -526,7 +534,7 @@ mod tests {
         }
     }
 
-    /// Caso BID-1632: resultado entregue e o `claude` vivo esperando um `ScheduleWakeup`.
+    /// Caso PROJ-1632: resultado entregue e o `claude` vivo esperando um `ScheduleWakeup`.
     #[tokio::test]
     async fn resultado_final_com_processo_vivo_encerra_e_conclui() {
         let dir = test_dir("vivo");

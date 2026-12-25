@@ -14,7 +14,7 @@ use std::time::Duration;
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 
-use super::{STOP, cli_host, install_signals, set_assets_from_exe, sync};
+use super::{DEFAULT_SLOTS, STOP, cli_host, install_signals, set_assets_from_exe, sync};
 use crate::hosting::RepoRef;
 use crate::commands::AppState;
 use crate::error::{AppError, AppResult};
@@ -235,7 +235,7 @@ pub fn run(argv: &[String]) -> i32 {
         }
     };
     set_assets_from_exe();
-    let cli = match cli_host(a.verbose) {
+    let cli = match cli_host(a.verbose, DEFAULT_SLOTS) {
         Ok(c) => c,
         Err(code) => return code,
     };

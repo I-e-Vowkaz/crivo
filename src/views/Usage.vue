@@ -28,8 +28,10 @@ const agentLabel: Record<string, string> = {
   "audit-opus": "Opus · auditoria",
   "rc-sonnet": "Sonnet · pedido de mudanças",
   "judge-sonnet": "Sonnet · juiz",
+  "card-check-sonnet": "Sonnet · critérios do card",
+  "delivery-sonnet": "Sonnet · relato da entrega",
   "quality-haiku": "Haiku · melhorias",
-  "browser-haiku": "Haiku · navegador",
+  "browser-haiku": "Haiku · navegador (descontinuado)",
 };
 
 // ---- custo médio por chamada, por agente (barras horizontais) ----

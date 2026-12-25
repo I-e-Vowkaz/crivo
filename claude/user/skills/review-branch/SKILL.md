@@ -191,3 +191,18 @@ Acréscimo de 2026-11-17. Se o manifest trouxer `card_key` (ex.: `PROJ-1676`), o
 ### Subagente obrigatório
 
 Acréscimo de 2026-11-17. No modo orquestrado, **sempre lance o `branch-reviewer`** (passo 4) para cada projeto, mesmo quando a mudança for pequena. Não revise o código na sessão principal: ela só prepara o prompt, consolida o que o subagente devolveu e aplica o passo 5. O app confere isso e marca com aviso o review feito sem o subagente.
+
+### Outro lado da task (`other_side`)
+
+Acréscimo de 2026-11-26. O app revisa front e back do mesmo card em execuções separadas, uma por projeto, mas cada uma pode trazer no manifest o outro lado como contexto:
+
+- `other_side`: `project`, `repo_name`, `worktree` (só leitura, já criado pelo app), `sha`, `reference`, `pr` (o PR aberto de lá, quando há), `same_card` (`false` quando é o código da base, sem mudanças desta task) e `prompt`.
+- No passo 4, o campo `OTHER_SIDE` do prompt do `branch-reviewer` recebe o texto de `other_side.prompt`, sem resumir, em vez de "não está em review". O subagente pode ler o `other_side.worktree` para conferir o contrato, como no uso manual com os dois lados.
+- O review continua sendo só do projeto de `projects`: todo achado tem `file` e `line` no `worktree` dele. Descarte achado com arquivo do outro lado.
+- Achado cruzado (contrato front↔back quebrado) segue a regra que vem no `prompt`: só entra quando a correção é deste lado. O review do outro lado registra o que é de lá, então o mesmo problema não aparece duas vezes.
+- Sem `other_side` no manifest, nada muda.
+
+Acréscimo de 2026-11-26 (vários repositórios): o `other_side` pode trazer mais de um repositório relacionado (o outro lado front ↔ back e outros clones com a branch da task, como um crawler).
+- `other_side.repos` lista todos, com os mesmos campos (`pair: true` no par front ↔ back); os campos do topo são os do primeiro. O app já passou `--add-dir` de cada `worktree`.
+- `other_side.prompt` descreve todos e traz a regra do achado cruzado para cada caso; continua indo inteiro, sem resumir, para o `OTHER_SIDE`.
+- Quando o `prompt` manda registrar aqui um contrato que se corrige num repositório sem review próprio (sem PR desta task), vale o `prompt`, e não a regra de "só quando a correção é deste lado" do item anterior. O `file` e a `line` continuam sendo deste projeto, no ponto que usa o contrato.

@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref } from "vue";
 import { api, events, loadJiraSite, type LimitState, type TriggerState } from "./api";
+import { checkLogin, checkLoginOnFocus, login, loginDone, loginError, loginNeeded, loginWaiting } from "./claudeLogin";
+import ClaudeLogin from "./views/ClaudeLogin.vue";
 import MyBranches from "./views/MyBranches.vue";
 import MyPrs from "./views/MyPrs.vue";
 import PrList from "./views/PrList.vue";
@@ -36,7 +38,18 @@ const triggerStates = ref<Record<string, TriggerState>>({});
 const running = computed(() => Object.values(triggerStates.value).filter((s) => s.state === "running").length);
 let unlistenTriggers: (() => void) | undefined;
 
+// ---- login do Claude (aviso global; em Configurações quem mostra é o cartão) ----
+let unlistenLogin: (() => void) | undefined;
+const showLogin = computed(
+  () =>
+    tab.value !== "settings" &&
+    !!login.value &&
+    (loginNeeded.value || loginWaiting.value || loginDone.value || !!loginError.value),
+);
+
 onMounted(async () => {
+  checkLogin();
+  window.addEventListener("focus", checkLoginOnFocus);
   // link do card nas listas
   loadJiraSite().catch(() => {});
   try {
@@ -48,6 +61,7 @@ onMounted(async () => {
   unlistenTriggers = await events.onTriggerStatus((e) => {
     triggerStates.value = { ...triggerStates.value, [e.id]: e.state };
   });
+  unlistenLogin = await events.onClaudeLogin(() => checkLogin());
   await refreshLimit();
   unlisten = await events.onClaudeLimit((v) => (limit.value = v));
   timer = setInterval(refreshLimit, 30_000);
@@ -55,6 +69,8 @@ onMounted(async () => {
 onUnmounted(() => {
   unlisten?.();
   unlistenTriggers?.();
+  unlistenLogin?.();
+  window.removeEventListener("focus", checkLoginOnFocus);
   if (timer) clearInterval(timer);
 });
 </script>
@@ -62,8 +78,8 @@ onUnmounted(() => {
 <template>
   <header class="top">
     <div class="brand">
-      <span class="brand-mark" aria-hidden="true">PR</span>
-      <h1>PR Review</h1>
+      <span class="brand-mark" aria-hidden="true">篩</span>
+      <h1>Crivo</h1>
     </div>
     <nav class="tabs">
       <button :class="['tab', { active: tab === 'prs' }]" @click="tab = 'prs'">Para eu revisar</button>
@@ -90,6 +106,11 @@ onUnmounted(() => {
     <button class="secondary" @click="tryNow">Tentar agora</button>
   </div>
 
+  <div v-if="showLogin" :class="['limit-banner', { calm: !loginNeeded && !loginError }]">
+    <span class="limit-icon" aria-hidden="true">{{ loginNeeded || loginError ? "◈" : "▣" }}</span>
+    <div class="limit-text"><ClaudeLogin /></div>
+  </div>
+
   <main>
     <PrList v-if="tab === 'prs'" @go-mine="tab = 'mine'" />
     <MyPrs v-else-if="tab === 'mine'" />
@@ -102,49 +123,9 @@ onUnmounted(() => {
 
 <style>
 /* =========================================================================
-   Tokens — terminal escuro: preto, branco, verde forte e laranja fraco só para alerta
-   (60-30-10), como o site do fuckads. Só tema escuro.
+   Base. Cores, fontes e formas vêm de design-system/project/tokens.json (npm run assets).
    ========================================================================= */
 :root {
-  color-scheme: dark;
-  --bg: #0a0b09;
-  --card: #0e100c;
-  --sunken: #070806;
-  --border: #1d211a;
-  --border-strong: #2e3328;
-  --text: #edefe8;
-  --muted: #8a9182;
-  --faint: #7a8272;
-  --accent: #b7ff2e;
-  --accent-hover: #ccff5e;
-  --accent-soft: rgba(183, 255, 46, 0.07);
-  --on-accent: #0c0e08;
-  /* sucesso é o próprio verde; falha e aviso são o laranja */
-  --ok: var(--accent);
-  --ok-bg: var(--accent-soft);
-  --alert: #e9a06b;
-  --alert-soft: rgba(233, 160, 107, 0.08);
-  --err: var(--alert);
-  --err-bg: var(--alert-soft);
-  --warn: var(--alert);
-  --warn-bg: var(--alert-soft);
-  --info: var(--text);
-  --info-bg: rgba(237, 239, 232, 0.05);
-  --off-bg: rgba(237, 239, 232, 0.04);
-  --sel: rgba(183, 255, 46, 0.05);
-  /* trecho alterado dentro da linha, no diff das sugestões */
-  --diff-add-hl: rgba(183, 255, 46, 0.22);
-  --diff-del-hl: rgba(233, 160, 107, 0.26);
-  --nav-bg: rgba(10, 11, 9, 0.92);
-  --grid: rgba(237, 239, 232, 0.028);
-  --noise: 0.035;
-  --mono: "JetBrains Mono Variable", "JetBrains Mono", ui-monospace, "DejaVu Sans Mono", monospace;
-  --sans: var(--mono);
-  /* canto cortado (cartões e painéis) e marcador verde nos cantos de cima */
-  --cut: 14px;
-  --cut-sm: 7px;
-  --radius: 0;
-  --radius-lg: 0;
   font-family: var(--mono);
   font-size: 13px;
   line-height: 1.55;
@@ -241,9 +222,8 @@ header.top {
   height: 22px;
   background: var(--accent);
   color: var(--on-accent);
-  font-size: 0.72rem;
-  font-weight: 800;
-  letter-spacing: 0.04em;
+  font-size: 1.05rem;
+  line-height: 1;
   clip-path: polygon(0 0, 100% 0, 100% calc(100% - 5px), calc(100% - 5px) 100%, 0 100%);
 }
 h1 {
@@ -314,6 +294,14 @@ button.tab.active {
   background: var(--alert-soft);
   border: 1px solid color-mix(in srgb, var(--alert) 40%, transparent);
   border-left: 3px solid var(--alert);
+}
+.limit-banner.calm {
+  background: var(--accent-soft);
+  border-color: color-mix(in srgb, var(--accent) 40%, transparent);
+  border-left-color: var(--accent);
+}
+.limit-banner.calm .limit-icon {
+  color: var(--accent);
 }
 .limit-icon {
   color: var(--alert);
@@ -391,6 +379,7 @@ button:disabled {
 /* o canto cortado (clip-path) esconderia o contorno de fora: o foco fica por dentro */
 button:focus-visible,
 input:focus-visible,
+select:focus-visible,
 textarea:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: -3px;
@@ -438,7 +427,8 @@ label {
   text-transform: uppercase;
   color: var(--muted);
 }
-input {
+input,
+select {
   font: inherit;
   font-size: 0.92rem;
   letter-spacing: 0;
@@ -451,7 +441,8 @@ input {
   min-width: 0;
   transition: border-color 0.15s;
 }
-input:focus {
+input:focus,
+select:focus {
   border-color: var(--accent);
 }
 label.check {
@@ -861,6 +852,69 @@ h3.sub {
 }
 .toolbar input.filter {
   width: 260px;
+}
+form.grid > .repo-picker {
+  flex: 1 1 100%;
+}
+.repo-picker {
+  display: grid;
+  gap: 8px;
+}
+.repo-head > span {
+  font-size: 0.72rem;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+.repo-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.repo-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  max-height: 280px;
+  overflow-y: auto;
+  border: 1px solid var(--border-strong);
+  background: var(--sunken);
+}
+.repo-list li {
+  border-top: 1px solid var(--border);
+  border-left: 2px solid transparent;
+}
+.repo-list li:first-child {
+  border-top: 0;
+}
+.repo-list li:hover {
+  background: var(--off-bg);
+}
+.repo-list li.on {
+  background: var(--sel);
+  border-left-color: var(--accent);
+}
+.repo-list label.repo-row {
+  width: 100%;
+  gap: 12px;
+  padding: 9px 12px;
+  cursor: pointer;
+  font-family: var(--mono);
+  font-size: 0.86rem;
+}
+.repo-slug {
+  color: var(--muted);
+}
+.repo-list li.on .repo-slug {
+  color: var(--text);
+}
+.repo-name {
+  color: var(--faint);
+  font-size: 0.76rem;
+}
+.repo-list .push {
+  margin-left: auto;
 }
 .hidden-list {
   list-style: none;

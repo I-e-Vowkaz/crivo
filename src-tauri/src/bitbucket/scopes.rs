@@ -1,10 +1,13 @@
 //! Escopos do API token, lidos do header `X-Oauth-Scopes` (achado 14 da Fase 0).
-//! O app só aceita token **somente leitura** com os três escopos que usa: o Crivo não escreve no
-//! Bitbucket.
+//! O app exige os três escopos de leitura que usa e aceita, além deles, só `write:pullrequest`
+//! (comentar no PR, desde 2026-12-15). Qualquer outro escopo de escrita, admin ou delete é recusado.
 
 use serde::Serialize;
 
 pub const REQUIRED: [&str; 3] = ["read:pullrequest", "read:repository", "read:user"];
+
+/// Único escopo que não é de leitura e que o app aceita: criar comentário no PR.
+pub const COMMENT: &str = "write:pullrequest";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ScopeCheck {
@@ -12,7 +15,7 @@ pub struct ScopeCheck {
     pub scopes: Vec<String>,
     /// Dos obrigatórios, os que faltam.
     pub missing: Vec<String>,
-    /// Qualquer escopo que não seja de leitura (`write:`, `admin:`, `delete:`...).
+    /// Qualquer escopo que não seja de leitura nem o de comentar (`write:repository`, `admin:`, `delete:`...).
     pub forbidden: Vec<String>,
 }
 
@@ -46,8 +49,13 @@ pub fn check(scopes: &[String]) -> ScopeCheck {
     ScopeCheck {
         scopes: scopes.to_vec(),
         missing: REQUIRED.iter().filter(|r| !bases.contains(r)).map(|r| (*r).to_owned()).collect(),
-        forbidden: scopes.iter().filter(|s| !s.starts_with("read:")).cloned().collect(),
+        forbidden: scopes.iter().filter(|s| !s.starts_with("read:") && base(s) != COMMENT).cloned().collect(),
     }
+}
+
+/// O token pode criar comentário no PR (`write:pullrequest`).
+pub fn can_comment(scopes: &[String]) -> bool {
+    scopes.iter().any(|s| base(s) == COMMENT)
 }
 
 #[cfg(test)]
@@ -68,12 +76,26 @@ mod tests {
     }
 
     #[test]
-    fn escopo_de_escrita_e_recusado() {
-        let s = parse(Some("read:pullrequest:bitbucket, read:repository:bitbucket, read:user:bitbucket, write:pullrequest:bitbucket")).unwrap();
+    fn escopo_de_escrita_no_repositorio_e_recusado() {
+        let s = parse(Some(
+            "read:repository:bitbucket, read:pullrequest:bitbucket, read:user:bitbucket, write:repository:bitbucket",
+        ))
+        .unwrap();
         let c = check(&s);
         assert!(!c.ok());
-        assert_eq!(c.forbidden, vec!["write:pullrequest:bitbucket"]);
+        assert_eq!(c.forbidden, vec!["write:repository:bitbucket"]);
         assert!(c.missing.is_empty());
+    }
+
+    #[test]
+    fn comentar_no_pr_e_aceito() {
+        let s = parse(Some(
+            "read:repository:bitbucket, read:pullrequest:bitbucket, read:user:bitbucket, write:pullrequest:bitbucket",
+        ))
+        .unwrap();
+        assert!(check(&s).ok());
+        assert!(can_comment(&s));
+        assert!(!can_comment(&parse(Some("read:pullrequest:bitbucket")).unwrap()));
     }
 
     #[test]

@@ -7,6 +7,7 @@ use reqwest::{Client, Method};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 
+use crate::hosting::Scope;
 use crate::error::{AppError, AppResult};
 use crate::secrets::{SecretKind, SecretStore};
 use rusqlite::{Connection, params};
@@ -22,6 +23,8 @@ pub struct User {
 #[derive(Debug, Deserialize)]
 pub struct Repo {
     pub full_name: String,
+    #[serde(default)]
+    pub private: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -46,6 +49,32 @@ pub struct Pull {
     pub requested_reviewers: Vec<User>,
     #[serde(default)]
     pub review_comments: i64,
+    #[serde(default)]
+    pub draft: bool,
+    /// Vínculo do autor com o repositório (`MEMBER`, `NONE`...).
+    #[serde(default)]
+    pub author_association: Option<String>,
+}
+
+/// Quem tem vínculo com o repositório.
+pub fn is_member(association: Option<&str>) -> bool {
+    matches!(association, Some("OWNER" | "MEMBER" | "COLLABORATOR"))
+}
+
+impl Pull {
+    /// De fora: fork de repositório público, aberto por quem não é membro. Branch do próprio
+    /// repositório só existe para quem pode gravar nele.
+    fn external(&self) -> bool {
+        let Some(base) = &self.base.repo else { return true };
+        let same = self.head.repo.as_ref().is_some_and(|h| h.full_name.eq_ignore_ascii_case(&base.full_name));
+        !(same || base.private || is_member(self.author_association.as_deref()))
+    }
+}
+
+/// Só no build de desenvolvimento, `CRIVO_GITHUB_API` troca o endereço (`scripts/webhook-demo.sh`).
+fn api_base() -> String {
+    let fake = if cfg!(debug_assertions) { std::env::var("CRIVO_GITHUB_API").ok() } else { None };
+    fake.unwrap_or_else(|| API.into())
 }
 
 pub struct Api {
@@ -57,7 +86,7 @@ pub struct Api {
 
 impl Api {
     pub fn new(token: String) -> AppResult<Self> {
-        Self::with_base(API, token)
+        Self::with_base(&api_base(), token)
     }
 
     /// Como `new`, com outro endereço da API (testes).
@@ -261,10 +290,13 @@ pub async fn sync_repo(
     owner: &str,
     repo: &str,
     all: Vec<Pull>,
+    scope: Scope,
 ) -> AppResult<usize> {
     // só os PRs que me dizem respeito têm os reviews lidos (uma chamada por PR). Se a busca
     // falhar (limite de taxa da busca), lê os reviews de todos e decide por eles, como antes.
-    let reviewed = api.reviewed_by_me(owner, repo).await.ok();
+    // Com `Scope::All` entram todos, e a busca não é feita.
+    let every = scope == Scope::All;
+    let reviewed = if every { None } else { api.reviewed_by_me(owner, repo).await.ok() };
     let mut relevant = Vec::new();
     for pr in all {
         let mine = pr.user.id == me.id;
@@ -279,7 +311,7 @@ pub async fn sync_repo(
             ))
             .await?;
         let by_me = reviews.iter().any(|r| r.pointer("/user/id").and_then(Value::as_i64) == Some(me.id));
-        if reviewed.is_none() && !mine && !requested && !by_me {
+        if !every && reviewed.is_none() && !mine && !requested && !by_me {
             continue;
         }
         let mut reviewers: std::collections::BTreeMap<String, Value> =
@@ -334,10 +366,10 @@ pub async fn sync_repo(
                 |r| r.get(0),
             )
             .ok();
-        tx.execute("INSERT INTO pull_requests (repository_id, bb_id, title, description, url, author_uuid, author_name, reviewers_json, source_branch, dest_branch, source_sha, dest_sha, source_repo, state, created_on, updated_on, category, changes_requested, last_synced_sha, changed_since_sync, comment_count)
-          VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,'OPEN',?14,?15,?16,?17,?11,?18,?19)
-          ON CONFLICT(repository_id, bb_id) DO UPDATE SET title=excluded.title, description=excluded.description, url=excluded.url, author_uuid=excluded.author_uuid, author_name=excluded.author_name, reviewers_json=excluded.reviewers_json, source_branch=excluded.source_branch, dest_branch=excluded.dest_branch, source_sha=excluded.source_sha, dest_sha=excluded.dest_sha, source_repo=excluded.source_repo, state='OPEN', updated_on=excluded.updated_on, category=excluded.category, changes_requested=excluded.changes_requested, changed_since_sync=excluded.changed_since_sync, comment_count=excluded.comment_count",
-          params![repo_id, pr.number, pr.title, pr.body, pr.html_url, pr.user.login, pr.user.login, serde_json::to_string(&reviewers)?, pr.head.r#ref, pr.base.r#ref, pr.head.sha, pr.base.sha, pr.head.repo.as_ref().map(|r| &r.full_name), pr.created_at, pr.updated_at, category, changes, prev.is_some_and(|old| old != pr.head.sha), pr.review_comments])?;
+        tx.execute("INSERT INTO pull_requests (repository_id, bb_id, title, description, url, author_uuid, author_name, reviewers_json, source_branch, dest_branch, source_sha, dest_sha, source_repo, state, created_on, updated_on, category, changes_requested, last_synced_sha, changed_since_sync, comment_count, external, draft)
+          VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,'OPEN',?14,?15,?16,?17,?11,?18,?19,?20,?21)
+          ON CONFLICT(repository_id, bb_id) DO UPDATE SET title=excluded.title, description=excluded.description, url=excluded.url, author_uuid=excluded.author_uuid, author_name=excluded.author_name, reviewers_json=excluded.reviewers_json, source_branch=excluded.source_branch, dest_branch=excluded.dest_branch, source_sha=excluded.source_sha, dest_sha=excluded.dest_sha, source_repo=excluded.source_repo, state='OPEN', updated_on=excluded.updated_on, category=excluded.category, changes_requested=excluded.changes_requested, changed_since_sync=excluded.changed_since_sync, comment_count=excluded.comment_count, external=excluded.external, draft=excluded.draft",
+          params![repo_id, pr.number, pr.title, pr.body, pr.html_url, pr.user.login, pr.user.login, serde_json::to_string(&reviewers)?, pr.head.r#ref, pr.base.r#ref, pr.head.sha, pr.base.sha, pr.head.repo.as_ref().map(|r| &r.full_name), pr.created_at, pr.updated_at, category, changes, prev.is_some_and(|old| old != pr.head.sha), pr.review_comments, !mine && pr.external(), pr.draft])?;
         seen.push(pr.number);
     }
     let mut stmt =
@@ -619,7 +651,7 @@ mod sync_tests {
         let me = User { login: "eu".into(), id: 7 };
         let db = std::sync::Mutex::new(crate::db::open_in_memory().unwrap());
         let pulls = vec![pull(1, "eu", &[]), pull(2, "outro", &[]), pull(3, "outro", &[])];
-        assert_eq!(sync_repo(&db, &api, &me, "acme", "app", pulls).await.unwrap(), 2);
+        assert_eq!(sync_repo(&db, &api, &me, "acme", "app", pulls, Scope::Mine).await.unwrap(), 2);
         assert_eq!(api.requests(), 4);
     }
 
@@ -643,7 +675,7 @@ mod sync_tests {
             pull(6, "outro", &[]),
         ];
         let db = std::sync::Mutex::new(crate::db::open_in_memory().unwrap());
-        assert_eq!(sync_repo(&db, &api, &me, "acme", "app", pulls).await.unwrap(), 3);
+        assert_eq!(sync_repo(&db, &api, &me, "acme", "app", pulls, Scope::Mine).await.unwrap(), 3);
         assert_eq!(api.requests(), 4);
         let reqs = srv.requests.lock().unwrap();
         assert!(reqs[0].contains("/search/issues?q=is%3Apr+is%3Aopen+repo%3Aacme%2Fapp+reviewed-by%3A%40me"), "{}", reqs[0]);
@@ -658,5 +690,25 @@ mod sync_tests {
         assert_eq!(rows, vec![(1, "authored".into()), (2, "review_requested".into()), (3, "review_requested".into())]);
         let reviewers: String = conn.query_row("SELECT reviewers_json FROM pull_requests WHERE bb_id = 3", [], |r| r.get(0)).unwrap();
         assert!(reviewers.contains(r#""approved":true"#), "{reviewers}");
+    }
+
+    #[test]
+    fn autor_de_fora_so_em_fork_publico_sem_vinculo() {
+        let external = |head: Value, private: bool, association: &str| {
+            let pr: Pull = serde_json::from_value(serde_json::json!({
+                "number": 1, "title": "t", "body": null, "html_url": "u", "created_at": "x", "updated_at": "x",
+                "user": {"login": "a", "id": 2}, "author_association": association,
+                "head": {"ref": "b", "sha": "s", "repo": head},
+                "base": {"ref": "main", "sha": "d", "repo": {"full_name": "acme/app", "private": private}}
+            }))
+            .unwrap();
+            pr.external()
+        };
+        let (same, fork) = (serde_json::json!({"full_name": "Acme/App"}), serde_json::json!({"full_name": "a/app"}));
+        assert!(external(fork.clone(), false, "NONE") && external(fork.clone(), false, "CONTRIBUTOR"));
+        assert!(external(Value::Null, false, "NONE"), "fork apagado");
+        assert!(!external(same, false, "NONE"), "branch do próprio repositório");
+        assert!(!external(fork.clone(), true, "NONE"), "repositório privado");
+        assert!(!external(fork, false, "MEMBER"));
     }
 }

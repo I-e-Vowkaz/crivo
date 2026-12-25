@@ -166,22 +166,56 @@ impl SessionRow {
     }
 }
 
-/// Worktree do outro lado da task (front ↔ back), ao lado do `wt` da correção.
+/// Pasta dos worktrees dos repositórios relacionados da task, ao lado do `wt` da correção.
 fn related_dir(run_dir: &Path) -> PathBuf {
     run_dir.join("related")
 }
 
-/// Numa sessão já começada sem o projeto relacionado (correção anterior a ele, ou clone do par
-/// que só apareceu depois): cria agora e devolve o texto que apresenta o projeto ao agente.
+/// Repositórios relacionados da task (`review::related::gather`): o outro lado front ↔ back e os
+/// outros clones da pasta, menos os ocultados, com a branch da task. Sem rede.
+async fn related_repos(host: &Host, t: &Target, root: &Path, dir: &Path) -> Vec<review::related::Related> {
+    let key = review::card_key(&t.branch, &t.title);
+    let names = review::related::task_names(&t.branch, key.as_deref());
+    let (prs, hidden, branch_reviews) = with_db(host, |c| {
+        Ok((
+            review::related::task_prs(c, &t.slug, &t.branch, key.as_deref())?,
+            crate::branches::hidden(c)?,
+            review::related::branch_reviews(c, &names)?,
+        ))
+    })
+    .unwrap_or_default();
+    let clone = t.repo.as_ref().map(|r| r.clone_path(root));
+    let lookup = review::related::Lookup {
+        root: clone.as_deref().and_then(Path::parent).unwrap_or(root),
+        slug: &t.slug,
+        branch: &t.branch,
+        key: key.as_deref(),
+        base: &t.base,
+        hidden: &hidden,
+        prs: &prs,
+        branch_reviews: &branch_reviews,
+        local_first: t.kind != "pr",
+    };
+    review::related::gather(&lookup, dir).await
+}
+
+fn related_lines(list: &[review::related::Related], branch: &str) -> String {
+    list.iter().map(|r| format!("{}\n", r.prompt_line(branch))).collect()
+}
+
+/// Numa sessão já começada sem os projetos relacionados (correção anterior a eles, ou clone que
+/// só ganhou a branch depois): cria agora e devolve o texto que apresenta os projetos ao agente.
 async fn late_related(host: &Host, t: &Target, s: &SessionRow) -> String {
     let dir = related_dir(&s.run_dir);
-    if dir.join(".git").exists() {
+    if !review::related::worktrees(&dir).is_empty() {
         return String::new();
     }
     let Ok(root) = with_db(host, review::repos_root) else { return String::new() };
-    match review::related::prepare(&root, &t.slug, &t.branch, &t.base, &dir).await {
-        Some(r) => format!("{}\n\n", r.prompt_line(&t.branch)),
-        None => String::new(),
+    let list = related_repos(host, t, &root, &dir).await;
+    if list.is_empty() {
+        String::new()
+    } else {
+        format!("{}\n", related_lines(&list, &t.branch))
     }
 }
 
@@ -393,9 +427,11 @@ fn claim_with(run_dir: &Path, alive: impl Fn(&Path) -> bool) -> AppResult<()> {
     Ok(())
 }
 
-/// Linha de comando do app com janela (não do `comments`, do `-p` nem do `--sync`).
+/// Linha de comando do app com janela (não do `comments`, do `-p`, do `--sync` nem dos outros
+/// subcomandos de terminal, como o `serve`).
 fn is_app_cmdline(args: &[&str]) -> bool {
-    !args.iter().skip(1).any(|a| matches!(*a, "comments" | "-p" | "--print" | "--sync" | "-h" | "--help"))
+    let terminal_sub = matches!(args.get(1).copied(), Some("serve" | "review-open" | "publish" | "prs" | "install-skills"));
+    !terminal_sub && !args.iter().skip(1).any(|a| matches!(*a, "comments" | "-p" | "--print" | "--sync" | "-h" | "--help"))
 }
 
 /// Algum app com janela deste programa está aberto? Para o `.rpm` antigo, que não grava `app.pid`.
@@ -1114,13 +1150,14 @@ fn analyzer_opts(run_dir: &Path, schema: &str, jira: bool) -> AppResult<Vec<Stri
         "--json-schema".into(), std::fs::read_to_string(review::assets().join("schemas").join(schema))?,
         "--add-dir".into(), run_dir.display().to_string(),
         "--allowedTools".into(), allowed,
-        "--disallowedTools".into(), "Edit Write NotebookEdit Agent mcp__claude-in-chrome__*".into(),
+        "--disallowedTools".into(), "Edit Write NotebookEdit WebFetch WebSearch Agent mcp__claude-in-chrome__*".into(),
     ];
-    if related.join(".git").exists() {
-        opts.extend(["--add-dir".into(), related.display().to_string()]);
+    for wt in review::related::worktrees(&related) {
+        opts.extend(["--add-dir".into(), wt.display().to_string()]);
     }
     // sem cache de 5 min: a conversa sobre os itens pode vir bem depois da análise
-    opts.extend(review::worker_config(false, jira));
+    // comentário de revisor é texto de fora: leitura só na execução e no clone
+    opts.extend(review::worker_config(jira, true));
     opts.extend(review::writing_style_opts());
     Ok(opts)
 }
@@ -1219,7 +1256,7 @@ async fn run_queue(host: &Host, fix_id: &str, t: &Target, repo: &Path, ctl: Arc<
                     items_file.display()
                 ),
             ),
-            None => (Session::New(uuid::Uuid::new_v4().to_string()), first_prompt(t, &s, &wt, &items_file, repo).await),
+            None => (Session::New(uuid::Uuid::new_v4().to_string()), first_prompt(host, t, &s, &wt, &items_file, repo).await),
         };
         let mut opts = analyzer_opts(&s.run_dir, "fix-analysis.json", s.card_key.is_some())?;
         opts.extend(["--max-turns".into(), "80".into(), "--max-budget-usd".into(), "3".into()]);
@@ -1227,10 +1264,10 @@ async fn run_queue(host: &Host, fix_id: &str, t: &Target, repo: &Path, ctl: Arc<
             session: session.clone(),
             name: format!("fix-rodada{round}"),
             opts,
-            prompt,
+            prompt: prompt + review::UNTRUSTED_NOTICE,
             cwd: wt.clone(),
             log_dir: s.run_dir.join("logs"),
-            env_extra: vec![],
+            env_extra: review::path_env(host.state(), &s.run_dir, repo, &wt),
             timeout: ANALYZE_TIMEOUT,
         };
         let out = claude::run(spec, ctl.clone(), |l| emit(host, fix_id, t, Some(&l), true)).await?;
@@ -1267,7 +1304,7 @@ async fn run_queue(host: &Host, fix_id: &str, t: &Target, repo: &Path, ctl: Arc<
     }
 }
 
-async fn first_prompt(t: &Target, s: &SessionRow, wt: &Path, items_file: &Path, repo: &Path) -> String {
+async fn first_prompt(host: &Host, t: &Target, s: &SessionRow, wt: &Path, items_file: &Path, repo: &Path) -> String {
     let base = git::run(repo, &["rev-parse", &format!("refs/remotes/origin/{}^{{commit}}", t.base)]).await.unwrap_or_else(|_| format!("origin/{}", t.base));
     let head = s.base_sha.clone().unwrap_or_default();
     let changed = git::run(wt, &["diff", "--name-only", &format!("{base}...HEAD")]).await.unwrap_or_default();
@@ -1289,15 +1326,12 @@ async fn first_prompt(t: &Target, s: &SessionRow, wt: &Path, items_file: &Path, 
         ),
         None => "CARD_KEY: (nenhuma)".into(),
     };
-    // o outro lado da task (front ↔ back), na mesma pasta dos clones
+    // os repositórios relacionados da task, na mesma pasta dos clones
     let related = match repo.parent() {
-        Some(root) => review::related::prepare(root, &t.slug, &t.branch, &t.base, &related_dir(&s.run_dir)).await,
-        None => None,
+        Some(root) => related_repos(host, t, root, &related_dir(&s.run_dir)).await,
+        None => Vec::new(),
     };
-    let related = match related {
-        Some(r) => format!("{}\n", r.prompt_line(&t.branch)),
-        None => "PROJETO_RELACIONADO: nenhum\n".into(),
-    };
+    let related = if related.is_empty() { "PROJETO_RELACIONADO: nenhum\n".to_owned() } else { related_lines(&related, &t.branch) };
     format!(
         "WORKTREE: {wt}\n{target}\nHEAD: {head}\nBASE: {base}\n{card_line}\nCONVENTIONS_FILE: {conventions}\n{related}COMMENTS_FILE: {items}\n\n\
          Confira cada item no código e devolva o veredito e, quando procede, a sugestão de correção.",
@@ -1537,14 +1571,16 @@ async fn turn(
     );
     let mut opts = analyzer_opts(&s.run_dir, "fix-turn.json", s.card_key.is_some())?;
     opts.extend(["--max-turns".into(), "40".into(), "--max-budget-usd".into(), "1.5".into()]);
+    let repo = with_db(host, |c| repo_of_target(c, t))?;
+    let env_extra = review::path_env(host.state(), &s.run_dir, &repo, &wt);
     let spec = Spec {
         session: Session::Resume(session_id.to_owned()),
         name: format!("fix-c{}", c.seq),
         opts,
-        prompt,
+        prompt: prompt + review::UNTRUSTED_NOTICE,
         cwd: wt,
         log_dir: s.run_dir.join("logs"),
-        env_extra: vec![],
+        env_extra,
         timeout: TURN_TIMEOUT,
     };
     let out = claude::run(spec, ctl, |l| emit(host, &c.fix_id, t, Some(&l), true)).await?;
@@ -2064,6 +2100,11 @@ mod tests {
         assert!(!is_app_cmdline(&["pr-review-orchestrator", "-p", "PROJ-1"]));
         assert!(!is_app_cmdline(&["pr-review-orchestrator", "--sync"]));
         assert!(!is_app_cmdline(&["pr-review-orchestrator", "--help"]));
+        // os outros modos de terminal também não são a janela
+        for sub in ["serve", "review-open", "publish", "prs", "install-skills"] {
+            assert!(!is_app_cmdline(&["/usr/bin/pr-review-orchestrator", sub]), "{sub}");
+        }
+        assert!(!is_app_cmdline(&["pr-review-orchestrator", "serve", "--port", "8080"]));
     }
 
     #[test]
@@ -2159,5 +2200,18 @@ mod tests {
         let err = advance_local(&repo, "PROJ-1", &old, &new).await.unwrap_err().to_string();
         assert!(err.contains("recebeu commits"), "{err}");
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn analise_de_comentario_so_le_na_execucao_e_no_clone() {
+        let opts = analyzer_opts(Path::new("/dados/fixes/f1"), "fix-turn.json", false).unwrap().join(" ");
+        for guard in ["guard-git.py", "guard-bash.py", "guard-paths.py", "WebFetch"] {
+            assert!(opts.contains(guard), "{guard}");
+        }
+        let host = review::CliHost::for_test(crate::db::open_in_memory().unwrap(), "/dados/app.db".into());
+        let env = review::path_env(&host.state, Path::new("/dados/fixes/f1"), Path::new("/clones/app"), Path::new("/dados/fixes/f1/wt"));
+        let get = |k: &str| env.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str()).unwrap_or("");
+        assert!(get("CRIVO_PATH_ROOTS").contains("/dados/fixes/f1") && get("CRIVO_PATH_ROOTS").contains("/clones/app"));
+        assert_eq!(get("CRIVO_PATH_DENY"), r#"["/dados"]"#);
     }
 }

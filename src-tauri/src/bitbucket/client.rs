@@ -180,6 +180,42 @@ impl Client {
     }
 }
 
+impl Client {
+    /// POST com corpo JSON. **Uma tentativa só**: repetir depois de erro de rede ou 5xx podia
+    /// duplicar o comentário (o Bitbucket pode ter gravado antes de a resposta se perder).
+    pub async fn post_json<T: DeserializeOwned>(&self, path_or_url: &str, body: &serde_json::Value) -> AppResult<Response<T>> {
+        let url = self.url(path_or_url)?;
+        let short = url.strip_prefix(&self.base).unwrap_or(&url).to_owned();
+        let n = self.requests.fetch_add(1, Ordering::Relaxed) + 1;
+        let t = Instant::now();
+        let resp = self
+            .http
+            .post(&url)
+            .basic_auth(&self.email, Some(&self.token))
+            .header("Accept", "application/json")
+            .json(body)
+            .send()
+            .await
+            .map_err(|e| AppError::Invalid(self.redact(&format!("POST {short}: erro de rede ({e}); confira no PR se o comentário saiu antes de tentar de novo"))))?;
+        let status = resp.status();
+        let headers = resp.headers().clone();
+        let bytes = resp.bytes().await.map_err(|e| AppError::Invalid(self.redact(&format!("lendo {short}: {e}"))))?;
+        self.log(&format!("#{n} POST {short}: HTTP {} em {:.1}s, {} bytes", status.as_u16(), t.elapsed().as_secs_f64(), bytes.len()));
+        if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
+            return Err(AppError::Invalid(format!(
+                "o Bitbucket recusou comentar (HTTP {}) em {short}: o token precisa do escopo write:pullrequest",
+                status.as_u16()
+            )));
+        }
+        if !status.is_success() {
+            let snippet: String = String::from_utf8_lossy(&bytes).chars().take(300).collect();
+            return Err(AppError::Invalid(self.redact(&format!("HTTP {} em {short}: {snippet}", status.as_u16()))));
+        }
+        let body = serde_json::from_slice(&bytes).map_err(|e| AppError::Invalid(format!("resposta inesperada de {short}: {e}")))?;
+        Ok(Response { body, headers })
+    }
+}
+
 /// `Retry-After` em segundos (o formato de data não é usado pelo Bitbucket), com teto.
 fn retry_after(h: &HeaderMap) -> Option<Duration> {
     let secs: u64 = h.get(RETRY_AFTER)?.to_str().ok()?.trim().parse().ok()?;
@@ -238,6 +274,8 @@ pub(crate) mod testserver {
                 }
                 let mut body = vec![0; len];
                 let _ = reader.read_exact(&mut body);
+                head.push_str("\r\n");
+                head.push_str(&String::from_utf8_lossy(&body));
                 seen.lock().unwrap().push(head);
                 let mut out = format!("HTTP/1.1 {} X\r\nContent-Length: {}\r\nConnection: close\r\n", canned.status, canned.body.len());
                 for (k, v) in &canned.headers {

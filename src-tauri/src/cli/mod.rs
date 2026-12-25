@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use rusqlite::{Connection, params};
+use rusqlite::Connection;
 use serde_json::{Value, json};
 
 use crate::hosting::RepoRef;
@@ -21,18 +21,28 @@ use crate::review::{self, CliHost, Host};
 use crate::{branches, db, secrets};
 
 pub mod comments;
+pub mod configure;
+pub mod open;
 pub mod prs;
+pub mod publish;
+pub mod serve;
+pub mod skills;
+
+/// Trava (`flock`) do `review-open` e do `serve` na pasta de dados: um processo só mexe no banco.
+pub(crate) const REVIEW_OPEN_LOCK: &str = "review-open.lock";
 
 const USAGE: &str = "\
 uso: pr-review-orchestrator -p <branch> [opções]
 
 Revisa o PR aberto da branch (ou a branch local, se não houver PR) com o mesmo
 pipeline do app: Sonnet, validação, melhorias do Haiku com o juiz e auditoria do Opus.
-O teste no navegador não roda pelo terminal.
 
 opções:
   --repo <slug|owner/repo>   só neste repositório (GitHub: owner/repo)
-  --sync                     atualiza os PRs do Bitbucket antes de procurar
+  --sync                     atualiza os PRs antes de procurar
+  --post                     depois do review, publica os bugs válidos como comentários no PR
+                             (Bitbucket: token com write:pullrequest; o que já foi publicado não se repete)
+  --post-improvements        com --post, publica também as melhorias técnicas
   --output-format text|json  formato do relatório no stdout (padrão: text)
   --verbose                  também escreve o log detalhado no stderr
   -h, --help                 mostra esta ajuda
@@ -50,6 +60,8 @@ struct Args {
     sync: bool,
     json: bool,
     verbose: bool,
+    post: bool,
+    post_improvements: bool,
 }
 
 fn parse(args: &[String]) -> Result<Args, String> {
@@ -61,6 +73,11 @@ fn parse(args: &[String]) -> Result<Args, String> {
             "-p" | "--print" => a.branch = value(arg)?,
             "--repo" => a.repo = Some(value(arg)?),
             "--sync" => a.sync = true,
+            "--post" => a.post = true,
+            "--post-improvements" => {
+                a.post = true;
+                a.post_improvements = true;
+            }
             "--verbose" => a.verbose = true,
             "--output-format" => match value(arg)?.as_str() {
                 "text" => a.json = false,
@@ -93,19 +110,46 @@ impl Target {
     }
 }
 
+/// PRs abertos da task: a branch pedida (sem diferenciar maiúsculas) e os da mesma chave de
+/// card, tirada do que foi pedido (`proj-1000` vale `PROJ-1000`) e dos PRs dessa branch. Assim o
+/// lado cuja branch não tem o nome do card entra pela chave do título.
 fn open_prs(conn: &Connection, branch: &str, repo: Option<&str>) -> AppResult<Vec<Target>> {
     let mut stmt = conn.prepare(
-        "SELECT p.id, r.slug, p.bb_id, p.title, p.url, r.provider, r.workspace FROM pull_requests p JOIN repositories r ON r.id = p.repository_id
-         WHERE p.state = 'OPEN' AND lower(p.source_branch) = lower(?1)
-         ORDER BY r.provider, r.workspace, r.slug",
+        "SELECT p.id, r.slug, p.bb_id, p.title, p.url, p.source_branch, r.provider, r.workspace FROM pull_requests p
+         JOIN repositories r ON r.id = p.repository_id
+         WHERE p.state = 'OPEN'
+         ORDER BY r.provider, r.workspace, r.slug, p.bb_id",
     )?;
-    let rows = stmt.query_map(params![branch], |r| {
-        let rr = RepoRef::from_row(&r.get::<_, String>(5)?, r.get(6)?, r.get(1)?)?;
-        let target = Target::Pr { id: r.get(0)?, label: rr.label(r.get(2)?), title: r.get(3)?, url: r.get(4)? };
-        Ok((rr, target))
-    })?;
-    let all: Vec<(RepoRef, Target)> = rows.collect::<Result<_, _>>()?;
-    Ok(all.into_iter().filter(|(rr, _)| repo.is_none_or(|f| rr.matches(f))).map(|(_, t)| t).collect())
+    struct Row {
+        repo: RepoRef,
+        id: i64,
+        number: i64,
+        title: String,
+        url: String,
+        branch: String,
+    }
+    let rows: Vec<Row> = stmt
+        .query_map([], |r| {
+            Ok(Row {
+                repo: RepoRef::from_row(&r.get::<_, String>(6)?, r.get(7)?, r.get(1)?)?,
+                id: r.get(0)?,
+                number: r.get(2)?,
+                title: r.get(3)?,
+                url: r.get(4)?,
+                branch: r.get(5)?,
+            })
+        })?
+        .collect::<Result<_, _>>()?;
+    let rows: Vec<Row> = rows.into_iter().filter(|r| repo.is_none_or(|f| r.repo.matches(f))).collect();
+    let mut keys: Vec<String> = review::card_key(&branch.to_uppercase(), "").into_iter().collect();
+    keys.extend(
+        rows.iter().filter(|r| r.branch.eq_ignore_ascii_case(branch)).filter_map(|r| review::card_key(&r.branch, &r.title)),
+    );
+    Ok(rows
+        .into_iter()
+        .filter(|r| r.branch.eq_ignore_ascii_case(branch) || review::card_key(&r.branch, &r.title).is_some_and(|k| keys.contains(&k)))
+        .map(|r| Target::Pr { id: r.id, label: r.repo.label(r.number), title: r.title, url: r.url })
+        .collect())
 }
 
 /// Branch local com esse nome (sem diferenciar maiúsculas) nos clones da pasta configurada.
@@ -137,10 +181,10 @@ async fn resolve(state: &AppState, a: &Args) -> AppResult<Vec<Target>> {
     local_branches(&root, &a.branch, a.repo.as_deref()).await
 }
 
-/// Sync do Bitbucket antes de procurar a branch; falha vira aviso no stderr.
+/// Sync antes de procurar a branch; falha vira aviso no stderr.
 pub(super) async fn sync(state: &AppState) {
-    eprintln!("atualizando os PRs do Bitbucket…");
-    match commands::sync_all(&state.db, &secrets::KeyringStore).await {
+    eprintln!("atualizando os PRs…");
+    match commands::sync_all(&state.db, state.secrets.as_ref()).await {
         Ok(r) => {
             for repo in r.repos.iter().filter(|x| x.error.is_some() || x.fetch_error.is_some()) {
                 eprintln!("AVISO {}: {}", repo.slug, repo.error.as_deref().or(repo.fetch_error.as_deref()).unwrap_or(""));
@@ -168,7 +212,7 @@ pub(super) fn install_signals() {
 
 /// Pasta `claude/` do pacote instalado: `/usr/bin/<exe>` → `/usr/lib/<productName>/claude`.
 /// Em dev, `review::assets()` cai no checkout.
-pub(super) fn set_assets_from_exe() {
+pub(crate) fn set_assets_from_exe() {
     if let Some(prefix) = std::env::current_exe().ok().and_then(|e| e.parent()?.parent().map(Path::to_path_buf)) {
         review::set_assets_root(prefix.join("lib").join("PR Review Orchestrator").join("claude"));
     }
@@ -187,7 +231,7 @@ pub fn run(argv: &[String]) -> i32 {
         }
     };
     set_assets_from_exe();
-    let cli = match cli_host(a.verbose) {
+    let cli = match cli_host(a.verbose, DEFAULT_SLOTS) {
         Ok(c) => c,
         Err(code) => return code,
     };
@@ -195,9 +239,12 @@ pub fn run(argv: &[String]) -> i32 {
     tauri::async_runtime::block_on(main(cli, a))
 }
 
-/// Abre o banco do app e monta o estado do modo terminal. `Err` traz o código de saída (a
-/// mensagem já foi para o stderr).
-pub(super) fn cli_host(verbose: bool) -> Result<Arc<CliHost>, i32> {
+/// Reviews ao mesmo tempo nos comandos do terminal (o mesmo teto do app).
+pub(super) const DEFAULT_SLOTS: usize = 5;
+
+/// Abre o banco do app e monta o estado do modo terminal, com `slots` reviews ao mesmo tempo.
+/// `Err` traz o código de saída (a mensagem já foi para o stderr).
+pub(super) fn cli_host(verbose: bool, slots: usize) -> Result<Arc<CliHost>, i32> {
     let db_path = crate::data_dir_headless().join("app.db");
     if !db_path.exists() {
         eprintln!("banco não encontrado em {}; abra o app uma vez e configure um provedor", db_path.display());
@@ -217,11 +264,11 @@ pub(super) fn cli_host(verbose: bool) -> Result<Arc<CliHost>, i32> {
                 crate::triggers::manager::Deadlines::default(),
             )),
             db: Mutex::new(conn),
-            secrets: Box::new(secrets::KeyringStore),
+            secrets: Box::new(secrets::EnvFileStore::new()),
             db_path,
             reviews: Default::default(),
-            review_slots: Arc::new(tokio::sync::Semaphore::new(5)),
-            browser_lock: tokio::sync::Mutex::new(()),
+            review_slots: Arc::new(tokio::sync::Semaphore::new(slots)),
+            review_slots_max: slots,
             publish_lock: tokio::sync::Mutex::new(()),
             claude_limit: Mutex::new(None),
         },
@@ -311,6 +358,32 @@ async fn main(cli: Arc<CliHost>, a: Args) -> i32 {
         (views, site)
     };
 
+    // agente autônomo: publica no PR o que o review achou (só PR, só review concluído)
+    let mut post_errors = 0;
+    if a.post && !STOP.load(Ordering::SeqCst) {
+        for (t, run_id) in &runs {
+            let Target::Pr { .. } = t else { continue };
+            let done = views.iter().any(|(vt, v)| vt.label() == t.label() && v["status"] == "completed");
+            if !done {
+                continue;
+            }
+            let opts = review::publish::Opts::auto(a.post_improvements);
+            match review::publish::publish(&cli.state.db, cli.state.secrets.as_ref(), run_id, opts).await {
+                Ok(r) => {
+                    eprintln!("[{}] comentários no PR: {} publicado(s), {} já estavam, {} falharam", t.label(), r.posted.len(), r.already.len(), r.failed.len());
+                    for (seq, why) in &r.failed {
+                        eprintln!("[{}] F{seq} não publicado: {why}", t.label());
+                    }
+                    post_errors += r.failed.len();
+                }
+                Err(e) => {
+                    eprintln!("[{}] não publicou no PR: {e}", t.label());
+                    post_errors += 1;
+                }
+            }
+        }
+    }
+
     if a.json {
         let out: Vec<Value> = views.iter().map(|(t, v)| json!({"target": target_json(t), "run": v})).collect();
         println!("{}", serde_json::to_string_pretty(&json!({"runs": out})).unwrap_or_default());
@@ -323,7 +396,7 @@ async fn main(cli: Arc<CliHost>, a: Args) -> i32 {
     let statuses: Vec<&str> = views.iter().map(|(_, v)| v["status"].as_str().unwrap_or("")).collect();
     if STOP.load(Ordering::SeqCst) || statuses.contains(&"cancelled") {
         130
-    } else if start_errors > 0 || statuses.len() < runs.len() || statuses.iter().any(|s| *s != "completed") {
+    } else if start_errors > 0 || post_errors > 0 || statuses.len() < runs.len() || statuses.iter().any(|s| *s != "completed") {
         1
     } else {
         0
@@ -411,6 +484,13 @@ fn report(t: &Target, run: &Value, jira_site: Option<&str>) -> String {
     improvements.sort_by_key(|f| std::cmp::Reverse(f["score"].as_i64().unwrap_or(-1)));
     let discarded = findings.iter().filter(|f| s(f, "validation") == "rejected" || s(f, "audit_decision") == "falso_positivo").count();
 
+    if !s(run, "delivery_text").is_empty() {
+        out.push(s(run, "delivery_text").to_owned());
+    }
+    if let Some(table) = card_check_table(&run["card_check"]) {
+        out.push(table);
+    }
+
     out.push(format!("## Achados ({})", main.len()));
     if main.is_empty() {
         out.push("Nenhum achado.".into());
@@ -477,6 +557,45 @@ fn rc_section(run: &Value, findings: &[Value]) -> Vec<String> {
     out
 }
 
+/// Seção "Critérios do card": tabela critério → situação → evidência (`card-check.json`).
+/// `None` se a etapa não rodou.
+fn card_check_table(check: &Value) -> Option<String> {
+    if check.is_null() {
+        return None;
+    }
+    if s(check, "status") == "failed" {
+        return Some(format!("## Critérios do card\n\nA conferência falhou: {}", s(check, "note")));
+    }
+    let empty = vec![];
+    let criteria = check["criteria"].as_array().unwrap_or(&empty);
+    let cell = |t: &str| t.replace('|', "\\|").split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut out = vec![format!("## Critérios do card ({})", criteria.len())];
+    if criteria.is_empty() {
+        out.push("Nenhum critério conferido.".into());
+    } else {
+        let mut rows = vec!["| Critério | Situação | Evidência |".to_owned(), "|---|---|---|".to_owned()];
+        for c in criteria {
+            let status = match s(c, "status") {
+                "atendido" => "atendido",
+                "parcial" => "**parcial**",
+                "nao_atendido" => "**não atendido**",
+                _ => "não verificável",
+            };
+            let mut evidence = cell(s(c, "evidence"));
+            let ids: Vec<&str> = c["findings"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+            if !ids.is_empty() {
+                evidence.push_str(&format!(" (ver {})", ids.join(", ")));
+            }
+            rows.push(format!("| {} | {status} | {evidence} |", cell(s(c, "criterion"))));
+        }
+        out.push(rows.join("\n"));
+    }
+    if !s(check, "note").is_empty() {
+        out.push(format!("Não conferido: {}", s(check, "note")));
+    }
+    Some(out.join("\n\n"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -486,9 +605,42 @@ mod tests {
     }
 
     #[test]
+    fn post_liga_a_publicacao_no_pr() {
+        let a = parse(&args(&["-p", "PROJ-1", "--post"])).unwrap();
+        assert!(a.post && !a.post_improvements);
+        let b = parse(&args(&["-p", "PROJ-1", "--post-improvements"])).unwrap();
+        assert!(b.post && b.post_improvements);
+        assert!(!parse(&args(&["-p", "PROJ-1"])).unwrap().post);
+    }
+
+    #[test]
+    fn prs_da_task_pela_branch_ou_pela_chave() {
+        let conn = crate::db::open_in_memory().unwrap();
+        conn.execute_batch(
+            "INSERT INTO repositories (id, workspace, slug) VALUES (1, 'w', 'acme-front'), (2, 'w', 'acme-back');
+             INSERT INTO pull_requests (id, repository_id, bb_id, title, url, author_uuid, source_branch, dest_branch,
+               source_sha, dest_sha, state, created_on, updated_on, category) VALUES
+             (1, 1, 10, 'PROJ-7 tela', 'u', 'a', 'feature/login', 'dev', 's', 'd', 'OPEN', 'c', 'u', 'review_requested'),
+             (2, 2, 20, 'api', 'u', 'a', 'PROJ-7', 'dev', 's', 'd', 'OPEN', 'c', 'u', 'review_requested'),
+             (3, 2, 21, 'PROJ-70', 'u', 'a', 'PROJ-70', 'dev', 's', 'd', 'OPEN', 'c', 'u', 'review_requested'),
+             (4, 2, 22, 'PROJ-7', 'u', 'a', 'PROJ-7-old', 'dev', 's', 'd', 'MERGED', 'c', 'u', 'review_requested');",
+        )
+        .unwrap();
+        let labels = |b: &str, repo: Option<&str>| -> Vec<String> {
+            open_prs(&conn, b, repo).unwrap().iter().map(Target::label).collect()
+        };
+        // pela branch do card acha também o front, que só tem a chave no título
+        assert_eq!(labels("proj-7", None), ["acme-back#20", "acme-front#10"]);
+        // pela branch fora do padrão acha o back pela chave do título
+        assert_eq!(labels("feature/login", None), ["acme-back#20", "acme-front#10"]);
+        assert_eq!(labels("PROJ-7", Some("acme-front")), ["acme-front#10"]);
+        assert!(labels("PROJ-9", None).is_empty());
+    }
+
+    #[test]
     fn le_os_argumentos() {
         let a = parse(&args(&["-p", " PROJ-1000 ", "--repo", "acme-back", "--output-format", "json", "--verbose"])).unwrap();
-        assert_eq!(a, Args { branch: "PROJ-1000".into(), repo: Some("acme-back".into()), sync: false, json: true, verbose: true });
+        assert_eq!(a, Args { branch: "PROJ-1000".into(), repo: Some("acme-back".into()), sync: false, json: true, verbose: true, post: false, post_improvements: false });
         assert!(parse(&args(&["--sync"])).is_err());
         assert!(parse(&args(&["-p"])).is_err());
         assert!(parse(&args(&["-p", "x", "--output-format", "xml"])).is_err());
@@ -534,6 +686,28 @@ mod tests {
         assert!(r.find("F2 · BLOQUEANTE · `b.php:9`\n\nfiltre o tenant").unwrap() < r.find("F1 · sugestão").unwrap());
         assert!(rc_section(&json!({"rc_status": null}), &findings).is_empty());
         assert!(rc_section(&json!({"rc_status": "failed"}), &findings)[0].contains("falhou"));
+}
+
+    #[test]
+    fn relatorio_com_os_criterios_do_card() {
+        let t = Target::Pr { id: 1, label: "repo#9".into(), title: "Título".into(), url: "https://bb/9".into() };
+        let mut run = json!({"status": "completed", "run_dir": "/tmp/r", "findings": [], "card_check": {
+            "status": "completed", "note": "não rodei os testes",
+            "criteria": [
+                {"criterion": "Clonar sem DFD | duplicado", "status": "atendido", "evidence": "pula os espelhos\n(`S.php:185`)", "refs": [], "findings": []},
+                {"criterion": "Valor planejado", "status": "nao_atendido", "evidence": "não recalcula", "refs": [], "findings": ["F2"]}
+            ]
+        }});
+        let r = report(&t, &run, None);
+        assert!(r.contains("## Critérios do card (2)"), "{r}");
+        assert!(r.contains("| Clonar sem DFD \\| duplicado | atendido | pula os espelhos (`S.php:185`) |"), "{r}");
+        assert!(r.contains("| Valor planejado | **não atendido** | não recalcula (ver F2) |"), "{r}");
+        assert!(r.contains("Não conferido: não rodei os testes"));
+        assert!(r.find("## Critérios do card").unwrap() < r.find("## Achados").unwrap());
+        run["card_check"] = json!({"status": "failed", "criteria": [], "note": "a conferência falhou (Failed)"});
+        assert!(report(&t, &run, None).contains("A conferência falhou: a conferência falhou (Failed)"));
+        run["card_check"] = Value::Null;
+        assert!(!report(&t, &run, None).contains("Critérios do card"));
     }
 
     #[test]

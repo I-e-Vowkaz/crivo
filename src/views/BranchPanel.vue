@@ -1,12 +1,12 @@
 <script setup lang="ts">
 import { computed, ref, watch } from "vue";
-import { api, errorText, type FixComment, type LocalBranch } from "../api";
+import { api, errorText, taskNotice, type FixComment, type LocalBranch } from "../api";
 import FixPanel from "./FixPanel.vue";
 import ReviewPanel from "./ReviewPanel.vue";
 
 /** Painel de uma branch local: o review (achados e melhorias) e as correções, no mesmo lugar. */
 const props = defineProps<{ slug: string; branch: LocalBranch }>();
-const emit = defineEmits<{ close: []; changed: [] }>();
+const emit = defineEmits<{ close: []; changed: []; started: [notice: string] }>();
 
 const mode = ref<"review" | "fix">(props.branch.last_run || !props.branch.fix ? "review" : "fix");
 const runId = ref<string | null>(props.branch.last_run?.id ?? null);
@@ -33,8 +33,11 @@ async function review() {
   error.value = "";
   starting.value = true;
   try {
-    runId.value = await api.reviewStartBranch(props.slug, props.branch.name);
+    // a branch e os outros repositórios da mesma task, cada um com o próprio review
+    const r = await api.reviewStartBranchTask(props.slug, props.branch.name);
+    runId.value = r.run_id;
     mode.value = "review";
+    emit("started", taskNotice(r));
     emit("changed");
   } catch (e) {
     error.value = errorText(e);
@@ -66,7 +69,6 @@ async function fix(seqs: number[]) {
     fixable
     :fix-state="fixState"
     @close="emit('close')"
-    @rerun="(id) => { runId = id; emit('changed'); }"
     @fix="fix"
   >
     <template #switch>
@@ -99,7 +101,7 @@ async function fix(seqs: number[]) {
       <p v-if="error" class="msg error">{{ error }}</p>
       <p class="muted">
         Esta branch ainda não foi revisada. O review compara o que está commitado nela com a base da origin, com o mesmo
-        fluxo de "Para eu revisar" (Sonnet, melhorias do Haiku e auditoria do Opus), sem o teste no navegador. Depois,
+        fluxo de "Para eu revisar" (Sonnet, melhorias do Haiku e auditoria do Opus). Depois,
         cada achado pode ser corrigido daqui.
       </p>
       <button :disabled="starting" @click="review">{{ starting ? "Iniciando…" : "Revisar" }}</button>

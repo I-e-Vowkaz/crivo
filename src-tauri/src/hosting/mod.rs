@@ -4,8 +4,11 @@
 //! rótulo, filtro da CLI, refs do git). Os chamadores não comparam o texto do provedor: perguntam
 //! a estes tipos.
 
+pub mod outgoing;
 mod provider;
 pub use provider::Provider;
+#[cfg(test)]
+pub use provider::BitbucketSession;
 
 use std::path::{Path, PathBuf};
 
@@ -46,9 +49,8 @@ impl Kind {
         }
     }
 
-    /// O Crivo só escreve (comentários, pedido de mudança) onde o provedor permite: o Bitbucket é
-    /// só leitura por decisão do projeto.
-    pub fn can_write(self) -> bool {
+    /// Pedir mudanças (`REQUEST_CHANGES`) só existe no GitHub; no Bitbucket o Crivo só comenta.
+    pub fn can_request_changes(self) -> bool {
         matches!(self, Kind::Github)
     }
 }
@@ -169,6 +171,24 @@ fn origin_matches(url: &str, owner: &str, slug: &str) -> bool {
     s == slug.to_lowercase() && o == owner.to_lowercase()
 }
 
+/// O repositório monitorado que corresponde a `repo` (sem diferenciar maiúsculas), com o nome
+/// como está nas configurações e no banco. `None`: não é monitorado.
+pub fn monitored(conn: &rusqlite::Connection, repo: &RepoRef) -> AppResult<Option<RepoRef>> {
+    let configured: Vec<(String, String)> = match repo.kind {
+        Kind::Bitbucket => {
+            let ws = crate::db::get_setting(conn, "bitbucket.workspace")?.and_then(|v| v.as_str().map(|s| s.trim().to_owned()));
+            let slugs = provider::bitbucket_repos(conn)?;
+            ws.map(|w| slugs.into_iter().map(|s| (w.clone(), s)).collect()).unwrap_or_default()
+        }
+        Kind::Github => crate::github::configured_repos(crate::db::get_setting(conn, "github.repos")?)?,
+    };
+    configured
+        .into_iter()
+        .find(|(o, s)| o.eq_ignore_ascii_case(&repo.owner) && s.eq_ignore_ascii_case(&repo.slug))
+        .map(|(o, s)| RepoRef::new(repo.kind.as_str(), &o, &s))
+        .transpose()
+}
+
 /// Quem eu sou no provedor, gravado no último sync: o `uuid` no Bitbucket e o `login` no GitHub
 /// (é o que vai em `reviewers_json[].uuid`).
 pub fn me(conn: &rusqlite::Connection, kind: Kind) -> AppResult<Option<String>> {
@@ -177,6 +197,25 @@ pub fn me(conn: &rusqlite::Connection, kind: Kind) -> AppResult<Option<String>> 
         Kind::Github => ("github.me", "login"),
     };
     Ok(crate::db::get_setting(conn, key)?.and_then(|v| v.get(field).and_then(serde_json::Value::as_str).map(str::to_owned)))
+}
+
+/// Quais PRs o sync traz (configuração `sync.scope`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Scope {
+    /// Só os PRs em que eu sou revisor ou autor (uso de cada dev na sua máquina).
+    #[default]
+    Mine,
+    /// Todos os PRs abertos do repo, de qualquer autor e revisor (agente autônomo que revisa tudo).
+    All,
+}
+
+impl Scope {
+    pub fn from_setting(v: Option<&serde_json::Value>) -> Self {
+        match v.and_then(|v| v.as_str()) {
+            Some("all") => Scope::All,
+            _ => Scope::Mine,
+        }
+    }
 }
 
 /// Resultado do sync de um repositório.
@@ -194,6 +233,27 @@ pub struct SyncResult {
     pub user: String,
     pub repos: Vec<RepoSync>,
     pub requests: u32,
+}
+
+impl SyncResult {
+    /// Repositórios (ou provedores) que falharam, prontos para o log.
+    pub fn errors(&self) -> Vec<String> {
+        self.repos.iter().filter_map(|r| r.error.as_ref().map(|e| format!("{}: {e}", r.slug))).collect()
+    }
+
+    /// Nada foi atualizado.
+    pub fn all_failed(&self) -> bool {
+        !self.repos.is_empty() && self.repos.iter().all(|r| r.error.is_some())
+    }
+
+    /// Escreve o resultado no stderr (terminal e servidor).
+    pub fn report(&self, prefix: &str) {
+        let errors = self.errors();
+        eprintln!("{prefix}sync: {} repositório(s) atualizado(s)", self.repos.len() - errors.len());
+        for e in errors {
+            eprintln!("{prefix}sync falhou em {e}");
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -229,8 +289,15 @@ mod tests {
         assert_eq!(Kind::parse("bitbucket"), Some(Kind::Bitbucket));
         assert_eq!(Kind::Bitbucket.as_str(), "bitbucket");
         assert_eq!(Kind::parse("gitlab"), None);
-        assert!(!Kind::Bitbucket.can_write() && Kind::Github.can_write());
+        assert!(!Kind::Bitbucket.can_request_changes() && Kind::Github.can_request_changes());
         assert_eq!(serde_json::to_value(Kind::Github).unwrap(), "github");
+    }
+
+    #[test]
+    fn escopo_padrao_e_so_os_meus() {
+        assert_eq!(Scope::from_setting(None), Scope::Mine);
+        assert_eq!(Scope::from_setting(Some(&serde_json::json!("all"))), Scope::All);
+        assert_eq!(Scope::from_setting(Some(&serde_json::json!("x"))), Scope::Mine);
     }
 
     #[test]
@@ -268,6 +335,20 @@ mod tests {
             assert!(RepoRef::new("github", owner, slug).is_err(), "{owner}/{slug}");
         }
         assert!(RepoRef::new("bitbucket", "acme", "acme-back").is_ok());
+    }
+
+    #[test]
+    fn monitorado_ignora_maiusculas_e_confere_o_dono() {
+        let conn = crate::db::open_in_memory().unwrap();
+        let bb = RepoRef::new("bitbucket", "Acme", "APP").unwrap();
+        assert_eq!(monitored(&conn, &bb).unwrap(), None);
+        crate::db::set_setting(&conn, "bitbucket.workspace", &serde_json::json!("acme")).unwrap();
+        crate::db::set_setting(&conn, "bitbucket.repos", &serde_json::json!(["app"])).unwrap();
+        crate::db::set_setting(&conn, "github.repos", &serde_json::json!(["acme/site"])).unwrap();
+        assert_eq!(monitored(&conn, &bb).unwrap(), Some(RepoRef::new("bitbucket", "acme", "app").unwrap()));
+        assert_eq!(monitored(&conn, &RepoRef::new("bitbucket", "outro", "app").unwrap()).unwrap(), None);
+        assert!(monitored(&conn, &RepoRef::new("github", "acme", "site").unwrap()).unwrap().is_some());
+        assert_eq!(monitored(&conn, &RepoRef::new("github", "acme", "app").unwrap()).unwrap(), None);
     }
 
     #[test]
