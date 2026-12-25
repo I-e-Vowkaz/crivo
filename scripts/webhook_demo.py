@@ -164,6 +164,9 @@ def main():
         env = {"PATH": f"{base}/bin:{os.environ['PATH']}", "HOME": str(base), "XDG_DATA_HOME": f"{base}/data",
                "CRIVO_GITHUB_API": github_api(pulls, posts), "CRIVO_SECRET_GITHUB_TOKEN": "token-falso-123",
                "CRIVO_SECRET_WEBHOOK_SECRET": SECRET}
+        if not window:
+            # como num servidor: sem sessão e sem cofre de senhas
+            env["DBUS_SESSION_BUS_ADDRESS"] = "unix:path=/nonexistent"
         conf = ["--github-repos", "acme/site", "--github-auth", "token", "--repos-root", f"{base}/projects",
                 "--scope", "all", "--webhook-port", str(port), "--webhook-bind", "127.0.0.1"]
         subprocess.run([BIN, "configure", *conf], env=env, check=True)

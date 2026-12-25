@@ -42,6 +42,10 @@ pub trait SecretStore: Send + Sync {
     fn get(&self, account: &str) -> AppResult<Option<String>>;
     /// Apagar o que não existe não é erro.
     fn delete(&self, account: &str) -> AppResult<()>;
+    /// Há um cofre nesta máquina? Um servidor sem Secret Service não tem.
+    fn available(&self) -> bool {
+        true
+    }
 }
 
 /// Cofre real do sistema.
@@ -74,6 +78,9 @@ impl SecretStore for KeyringStore {
             Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
             Err(e) => Err(AppError::Secret(e.to_string())),
         }
+    }
+    fn available(&self) -> bool {
+        Self::status().is_ok()
     }
 }
 
@@ -187,6 +194,9 @@ impl SecretStore for EnvFileStore {
     }
     fn delete(&self, account: &str) -> AppResult<()> {
         self.inner.delete(account)
+    }
+    fn available(&self) -> bool {
+        self.inner.available()
     }
 }
 

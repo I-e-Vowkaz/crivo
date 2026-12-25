@@ -6,10 +6,11 @@
 //! do webhook) viram `***`; texto com cara de credencial que o app não
 //! conhece (chave privada, token da Atlassian, da Anthropic, do GitHub, chave da AWS) não sai.
 
-use crate::error::AppResult;
+use crate::error::{AppError, AppResult};
 use crate::secrets::{Redactor, SecretKind, SecretStore};
 
-/// Segredos do cofre que não podem sair num comentário. Os que faltam no cofre ficam de fora.
+/// Segredos do cofre que não podem sair num comentário. Os que faltam no cofre ficam de fora, e
+/// numa máquina sem cofre só existem os que vêm do ambiente. Cofre que existe e falha é erro.
 pub fn outgoing_secrets(store: &dyn SecretStore) -> AppResult<Vec<String>> {
     let accounts = [
         SecretKind::Bitbucket.account(),
@@ -19,7 +20,11 @@ pub fn outgoing_secrets(store: &dyn SecretStore) -> AppResult<Vec<String>> {
     ];
     let mut out = Vec::new();
     for a in accounts {
-        if let Some(v) = store.get(&a)? {
+        let value = match store.get(&a) {
+            Err(AppError::Secret(_)) if !store.available() => None,
+            other => other?,
+        };
+        if let Some(v) = value {
             let v = v.trim().to_owned();
             if !v.is_empty() {
                 out.push(v);
@@ -143,5 +148,35 @@ mod tests {
         let mut got = outgoing_secrets(&store).unwrap();
         got.sort();
         assert_eq!(got, vec!["segredo-do-webhook", "tok-do-bitbucket-1", "tok-do-github-1"]);
+    }
+
+    /// Cofre que sempre falha: ausente na máquina, ou presente e trancado.
+    struct Broken {
+        available: bool,
+    }
+
+    impl SecretStore for Broken {
+        fn set(&self, _: &str, _: &str) -> AppResult<()> {
+            Ok(())
+        }
+        fn get(&self, _: &str) -> AppResult<Option<String>> {
+            Err(AppError::Secret("sem acesso".into()))
+        }
+        fn delete(&self, _: &str) -> AppResult<()> {
+            Ok(())
+        }
+        fn available(&self) -> bool {
+            self.available
+        }
+    }
+
+    #[test]
+    fn servidor_sem_cofre_publica_com_os_segredos_do_ambiente() {
+        let store = |available| {
+            let env = |k: &str| (k == "CRIVO_SECRET_GITHUB_TOKEN").then(|| "token-do-ambiente".to_owned());
+            crate::secrets::EnvFileStore::with_inner(Box::new(Broken { available }), Box::new(env))
+        };
+        assert_eq!(outgoing_secrets(&store(false)).unwrap(), ["token-do-ambiente"]);
+        assert!(outgoing_secrets(&store(true)).is_err(), "cofre trancado: não publica sem saber o que esconder");
     }
 }
