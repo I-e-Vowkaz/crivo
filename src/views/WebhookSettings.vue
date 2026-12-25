@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref } from "vue";
+import { computed, onMounted, ref } from "vue";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { api, errorText, formatDate, type WebhookView } from "../api";
+import { useLive } from "../live";
 
 const view = ref<WebhookView | null>(null);
 const form = ref({ enabled: false, port: 8377, bind: "127.0.0.1", publish: false });
@@ -11,7 +12,9 @@ const secret = ref("");
 const budget = ref({ daily: 50, repo: 0 });
 const busy = ref(false);
 const message = ref<{ kind: "ok" | "error"; text: string } | null>(null);
-let timer: ReturnType<typeof setInterval> | undefined;
+/** Os campos já têm o que está salvo. */
+const ready = ref(false);
+const live = useLive();
 
 const hookUrl = computed(() => {
   const base = publicUrl.value.trim().replace(/\/+$/, "").replace(/\/webhook$/, "");
@@ -64,19 +67,23 @@ const saveSecret = () =>
   }, "Segredo salvo e copiado: cole no cadastro do webhook no provedor.");
 
 onMounted(async () => {
+  live.every(5000, refresh);
   await refresh();
   if (view.value) {
     const { enabled, port, bind, publish } = view.value;
     form.value = { enabled, port, bind, publish };
   }
-  publicUrl.value = (await api.settingGet<string>("webhook.public_url").catch(() => "")) ?? "";
-  budget.value = {
-    daily: (await api.settingGet<number>("budget.daily_usd").catch(() => null)) ?? 50,
-    repo: (await api.settingGet<number>("budget.repo_daily_usd").catch(() => null)) ?? 0,
-  };
-  timer = setInterval(refresh, 5000);
+  try {
+    publicUrl.value = (await api.settingGet<string>("webhook.public_url")) ?? "";
+    budget.value = {
+      daily: (await api.settingGet<number>("budget.daily_usd")) ?? 50,
+      repo: (await api.settingGet<number>("budget.repo_daily_usd")) ?? 0,
+    };
+    ready.value = view.value !== null;
+  } catch (e) {
+    message.value = { kind: "error", text: errorText(e) };
+  }
 });
-onUnmounted(() => clearInterval(timer));
 </script>
 
 <template>
@@ -125,7 +132,7 @@ onUnmounted(() => clearInterval(timer));
       <p v-if="exposed" class="msg warn wide">
         Fora de 127.0.0.1, a porta fica aberta para a rede. Prefira um túnel ou proxy com HTTPS.
       </p>
-      <div><button type="submit" :disabled="busy">Salvar</button></div>
+      <div><button type="submit" :disabled="busy || !ready">Salvar</button></div>
     </form>
 
     <div class="token">

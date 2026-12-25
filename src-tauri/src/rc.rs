@@ -95,7 +95,6 @@ fn plan(conn: &Connection, run_id: &str, skip: &[i64]) -> AppResult<Plan> {
     let body = [
         summary.unwrap_or_default().trim().to_owned(),
         if outside.is_empty() { String::new() } else { format!("Fora das linhas do diff:\n\n{}", outside.join("\n")) },
-        marker.clone(),
     ]
     .into_iter()
     .filter(|s| !s.is_empty())
@@ -104,16 +103,23 @@ fn plan(conn: &Connection, run_id: &str, skip: &[i64]) -> AppResult<Plan> {
     Ok(Plan { repo, number, sha, event: if blocking { "REQUEST_CHANGES" } else { "COMMENT" }, body, inline, seqs, marker })
 }
 
-/// A mesma checagem dos achados publicados: segredo conhecido vira `***`, e texto com cara de
-/// credencial cancela o envio.
-fn redact(plan: &mut Plan, secrets: &[String]) -> AppResult<()> {
-    let refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
-    let clean = |t: &str| crate::review::redact_outgoing(t, &refs).map_err(AppError::Invalid);
-    plan.body = clean(&plan.body)?;
+/// A mesma limpeza dos achados publicados. O marcador, um comentário HTML, entra depois dela.
+fn redact(plan: &mut Plan, secrets: &[String]) {
+    let clean = |t: &str| crate::review::publish::outgoing_text(t, secrets);
+    plan.body = [clean(&plan.body), plan.marker.clone()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\n\n");
     for c in &mut plan.inline {
-        c["body"] = json!(clean(c["body"].as_str().unwrap_or(""))?);
+        c["body"] = json!(clean(c["body"].as_str().unwrap_or("")));
     }
-    Ok(())
+}
+
+/// Os comentários de linha no corpo: a saída quando o GitHub recusa uma das linhas.
+fn all_in_body(plan: &Plan) -> String {
+    let items: Vec<String> = plan
+        .inline
+        .iter()
+        .map(|c| format!("- `{}:{}` {}", c["path"].as_str().unwrap_or(""), c["line"], c["body"].as_str().unwrap_or("").replace('\n', "\n  ")))
+        .collect();
+    format!("{}\n\n{}", items.join("\n"), plan.body)
 }
 
 #[tauri::command]
@@ -135,10 +141,16 @@ pub async fn send_request_changes(state: State<'_, AppState>, run_id: String, sk
     let mut plan = plan;
     let mut secrets = crate::review::outgoing::outgoing_secrets(state.secrets.as_ref())?;
     secrets.extend(provider.token().map(str::to_owned));
-    redact(&mut plan, &secrets)?;
-    let (remote, url) = provider
-        .publish(&plan.repo, plan.number, &plan.sha, &plan.body, &plan.marker, &plan.inline, plan.event == "REQUEST_CHANGES")
-        .await?;
+    redact(&mut plan, &secrets);
+    let blocking = plan.event == "REQUEST_CHANGES";
+    let sent = provider.publish(&plan.repo, plan.number, &plan.sha, &plan.body, &plan.marker, &plan.inline, blocking).await;
+    let (remote, url) = match sent {
+        // uma linha que o GitHub não aceita derruba o pedido inteiro, sem gravar nada
+        Err(e) if !plan.inline.is_empty() && e.to_string().contains("HTTP 422") => {
+            provider.publish(&plan.repo, plan.number, &plan.sha, &all_in_body(&plan), &plan.marker, &[], blocking).await?
+        }
+        other => other?,
+    };
     let conn = state.db.lock().map_err(|_| AppError::Invalid("banco indisponível".into()))?;
     for seq in &plan.seqs {
         conn.execute(
@@ -196,17 +208,28 @@ mod tests {
         assert!(p.inline[1]["body"].as_str().unwrap().starts_with("**Sugestão**"));
         assert!(p.body.starts_with("Falta tratar o tenant."));
         assert!(p.body.contains("- `d.php:40` achado 4\n\n  **Bloqueante.** quebra o job\n  em produção"), "{}", p.body);
-        assert!(p.body.ends_with("<!-- crivo-rc:r1:2,4,1 -->"));
+        assert_eq!(p.marker, "<!-- crivo-rc:r1:2,4,1 -->");
     }
 
     #[test]
     fn segredo_nao_sai_no_pedido() {
         let mut p = plan(&seed("github", "completed"), "r1", &[]).unwrap();
         p.inline[0]["body"] = json!("vazou tok-secreto-123456");
-        redact(&mut p, &["tok-secreto-123456".into()]).unwrap();
+        redact(&mut p, &["tok-secreto-123456".into()]);
         assert_eq!(p.inline[0]["body"], "vazou ***");
-        p.body = "AKIAIOSFODNN7EXAMPLE".into();
-        assert!(redact(&mut p, &[]).is_err());
+        assert!(p.body.ends_with("\n\n<!-- crivo-rc:r1:2,4,1 -->"), "o marcador sai inteiro: {}", p.body);
+        p.body = "AKIAIOSFODNN7EXAMPLE @ana <!-- x".into();
+        redact(&mut p, &[]);
+        assert!(p.body.starts_with("AKIA*** @\u{200b}ana &lt;!-- x\n\n<!-- crivo-rc:"), "{}", p.body);
+    }
+
+    #[test]
+    fn linha_recusada_vai_para_o_corpo() {
+        let mut p = plan(&seed("github", "completed"), "r1", &[]).unwrap();
+        redact(&mut p, &[]);
+        let body = all_in_body(&p);
+        assert!(body.contains("- `b.php:") && body.contains("filtra pelo tenant") && body.contains("Falta tratar o tenant."), "{body}");
+        assert!(body.ends_with(&p.marker));
     }
 
     #[test]

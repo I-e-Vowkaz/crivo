@@ -19,7 +19,7 @@ use tauri::{AppHandle, Emitter};
 
 use super::claude::{self, RunCtl, Session, Spec, Status};
 use super::related::{self, Related};
-use super::{Host, READ_ONLY_TOOLS, git, repos_root, worker_config};
+use super::{Host, git, guarded_tools, repos_root, worker_config};
 use crate::commands::AppState;
 use crate::error::{AppError, AppResult};
 
@@ -239,15 +239,20 @@ pub fn ask_host(
         }
         reg.insert(key(&run_id), ctl.clone());
     }
-    {
-        let conn = state.db.lock().map_err(|_| AppError::Invalid("banco indisponível".into()))?;
-        conn.execute("INSERT INTO review_chat (run_id, role, content) VALUES (?1, 'user', ?2)", params![run_id, question])?;
+    let saved = state.db.lock().map_err(|_| AppError::Invalid("banco indisponível".into())).and_then(|conn| {
+        Ok(conn.execute("INSERT INTO review_chat (run_id, role, content) VALUES (?1, 'user', ?2)", params![run_id, question])?)
+    });
+    if let Err(e) = saved {
+        state.reviews.lock().unwrap().remove(&key(&run_id)); // senão o chat ficaria "respondendo" até reabrir o app
+        return Err(e);
     }
     emit(&host, &run_id, None, true);
 
     Ok(tauri::async_runtime::spawn(async move {
-        let result = answer(&host, &run_id, &info, &root, &question, opts, ctl.clone()).await;
+        let result = super::no_panic(answer(&host, &run_id, &info, &root, &question, opts, ctl.clone())).await;
         let st = host.state();
+        st.db.clear_poison();
+        st.reviews.clear_poison();
         st.reviews.lock().unwrap().remove(&key(&run_id));
         let (role, content, cost, ret) = match result {
             Ok((text, cost)) => ("assistant", text.clone(), Some(cost), Ok(text)),
@@ -324,19 +329,19 @@ async fn answer(
     let session = plan_session(info.session.as_deref(), opts.untrusted);
     let prompt = match &session {
         Session::Resume(_) => question.to_owned(),
-        Session::New(id) => {
-            let st = host.state();
-            let conn = st.db.lock().map_err(|_| AppError::Invalid("banco indisponível".into()))?;
-            conn.execute("UPDATE review_runs SET chat_session_id = ?1 WHERE id = ?2", params![id, run_id])?;
-            first_prompt(info, &wt, &rel, question, false)
-        }
+        Session::New(_) => first_prompt(info, &wt, &rel, question, false),
         // texto de fora: sessão descartável, sem a conversa do painel e sem gravar sessão
         Session::Ephemeral => first_prompt(info, &wt, &rel, question, true),
     };
     let data_dir = host.state().db_path.parent().map(Path::to_path_buf);
-    let (cli_opts, env_extra) = chat_cli(info, &wt, &rel, opts.untrusted, data_dir.as_deref());
+    let (cli_opts, env_extra) = chat_cli(info, super::path_env(host.state(), &info.run_dir, &repo, &wt), &wt, &rel, opts.untrusted, data_dir.as_deref());
+    let save_session = |id: Option<&str>| -> AppResult<()> {
+        let conn = host.state().db.lock().map_err(|_| AppError::Invalid("banco indisponível".into()))?;
+        conn.execute("UPDATE review_runs SET chat_session_id = ?1 WHERE id = ?2", params![id, run_id])?;
+        Ok(())
+    };
     let spec = Spec {
-        session,
+        session: session.clone(),
         name: "chat".into(),
         opts: cli_opts,
         prompt,
@@ -355,6 +360,17 @@ async fn answer(
     }
     let cost = out.result.as_ref().and_then(|r| r.get("total_cost_usd")).and_then(Value::as_f64).unwrap_or(0.0);
     let text = out.result.as_ref().and_then(|r| r.get("result")).and_then(Value::as_str).unwrap_or("").trim().to_owned();
+    match (&session, out.status) {
+        // só depois de responder: uma sessão que não chegou a existir não pode ser retomada
+        (Session::New(id), Status::Completed) => save_session(Some(id))?,
+        (Session::Resume(_), Status::Failed) if format!("{text}\n{}", out.stderr_tail).contains("No conversation found") => {
+            save_session(None)?;
+            return Err(AppError::Invalid(
+                "o Claude Code não tem mais a conversa anterior deste review; pergunte de novo para começar outra".into(),
+            ));
+        }
+        _ => {}
+    }
     match out.status {
         Status::Completed if !text.is_empty() => Ok((text, cost)),
         Status::Cancelled => Err(AppError::Invalid("cancelado".into())),
@@ -380,17 +396,25 @@ fn plan_session(saved: Option<&str>, untrusted: bool) -> Session {
 
 /// Opções do `claude` do chat e o ambiente extra. Com `untrusted` (comentário do PR pelo
 /// webhook): nada de Bash, leitura só nas raízes (worktree, card, achados e relacionados) pelo
-/// `guard-paths.py`, que recebe as raízes e a pasta de dados do app no ambiente.
-fn chat_cli(info: &RunInfo, wt: &Path, rel: &[Related], untrusted: bool, data_dir: Option<&Path>) -> (Vec<String>, Vec<(String, String)>) {
+/// `guard-paths.py`, que recebe as raízes e a pasta de dados do app no ambiente. No painel, as
+/// travas são as do review (`panel_env`).
+fn chat_cli(
+    info: &RunInfo,
+    panel_env: Vec<(String, String)>,
+    wt: &Path,
+    rel: &[Related],
+    untrusted: bool,
+    data_dir: Option<&Path>,
+) -> (Vec<String>, Vec<(String, String)>) {
     let (allowed, denied) = if untrusted {
         (
             "Read Grep Glob ToolSearch mcp__atlassian__getJiraIssue".to_owned(),
             "Bash Edit Write NotebookEdit Agent WebFetch WebSearch mcp__claude-in-chrome__*",
         )
     } else {
-        let mut allowed = READ_ONLY_TOOLS.replace("Agent ", "");
+        let mut allowed = guarded_tools(false);
         allowed.push_str(" ToolSearch mcp__atlassian__getJiraIssue");
-        (allowed, "Edit Write NotebookEdit Agent mcp__claude-in-chrome__*")
+        (allowed, "Edit Write NotebookEdit Agent WebFetch WebSearch mcp__claude-in-chrome__*")
     };
     let mut opts: Vec<String> = vec![
         "--model".into(), "sonnet".into(), "--effort".into(), "medium".into(),
@@ -403,10 +427,10 @@ fn chat_cli(info: &RunInfo, wt: &Path, rel: &[Related], untrusted: bool, data_di
         opts.extend(["--add-dir".into(), r.dir.display().to_string()]);
     }
     // sem cache de 5 min: a próxima pergunta pode vir bem depois e reaproveita o de 1 h
-    opts.extend(worker_config(info.card_key.is_some(), untrusted));
+    opts.extend(worker_config(info.card_key.is_some(), true));
     opts.extend(super::writing_style_opts());
     if !untrusted {
-        return (opts, vec![]);
+        return (opts, panel_env);
     }
     // da pasta da execução, só o card e os achados: o resto dela tem os logs, inclusive os da
     // conversa do painel (`chat-logs`)
@@ -422,17 +446,38 @@ fn chat_cli(info: &RunInfo, wt: &Path, rel: &[Related], untrusted: bool, data_di
         (super::PATH_DENY_ENV.to_owned(), serde_json::json!(deny).to_string()),
     ];
     env.extend(super::no_bare_repo());
+    // só o card deste PR: o MCP lê qualquer um que a conta do Jira alcança
+    env.push((super::JIRA_KEY_ENV.to_owned(), info.card_key.clone().unwrap_or_default()));
     (opts, env)
 }
 
-/// Ao abrir o app: remove os worktrees de chat (e do projeto relacionado) de execuções anteriores.
-pub async fn cleanup_worktrees(runs_dir: PathBuf, root: PathBuf) {
-    let Ok(entries) = std::fs::read_dir(&runs_dir) else { return };
+/// Worktrees de execuções anteriores: os da conversa e, de um review que o app ou o `serve` não
+/// terminou (queda, SIGKILL), o do código e os relacionados. Os de um terminal ainda vivo ficam.
+/// Chame antes de aceitar trabalho novo: a lista é a deste momento.
+pub fn stale_worktrees(runs_dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(runs_dir) else { return vec![] };
+    let own = std::process::id().to_string();
+    let mut out = Vec::new();
+    for dir in entries.flatten().map(|e| e.path()) {
+        let mine = std::fs::read_to_string(dir.join(super::CLI_PID_FILE)).is_ok_and(|p| p.trim() == own);
+        if super::cli_alive(&dir) && !mine {
+            continue;
+        }
+        for wt in ["chat-wt", "wt"] {
+            out.extend(Some(dir.join(wt)).filter(|w| w.join(".git").exists()));
+        }
+        for group in ["chat-related", super::RELATED_DIR] {
+            out.extend(related::worktrees(&dir.join(group)));
+        }
+    }
+    out
+}
+
+/// Remove os `stale_worktrees`.
+pub async fn cleanup_worktrees(stale: Vec<PathBuf>, root: PathBuf) {
     let mut repos = std::collections::HashSet::new();
-    for e in entries.flatten() {
-        let chat_wt = e.path().join("chat-wt");
-        let wts = std::iter::once(chat_wt).filter(|w| w.join(".git").exists()).chain(related::worktrees(&e.path().join("chat-related")));
-        for wt in wts {
+    {
+        for wt in stale {
             if let Some(repo) = related::owner_repo(&wt) {
                 let _ = git::raw(&repo, &["worktree", "remove", "--force", &wt.display().to_string()]).await;
                 repos.insert(repo);
@@ -589,15 +634,15 @@ mod tests {
     }
 
     #[test]
-    fn chat_do_painel_continua_com_as_ferramentas_de_antes() {
+    fn chat_do_painel_tem_as_travas_do_review() {
         let wt = Path::new("/dados/runs/r1/chat-wt");
-        let (opts, env) = chat_cli(&info(), wt, &[related_dir("/dados/runs/r1/chat-related/acme-front")], false, Some(Path::new("/dados")));
-        let mut allowed = READ_ONLY_TOOLS.replace("Agent ", "");
+        let (opts, env) = chat_cli(&info(), vec![("X".into(), "1".into())], wt, &[related_dir("/dados/runs/r1/chat-related/acme-front")], false, Some(Path::new("/dados")));
+        let mut allowed = guarded_tools(false);
         allowed.push_str(" ToolSearch mcp__atlassian__getJiraIssue");
         assert_eq!(flag(&opts, "--allowedTools"), allowed);
-        assert_eq!(flag(&opts, "--disallowedTools"), "Edit Write NotebookEdit Agent mcp__claude-in-chrome__*");
-        assert!(!flag(&opts, "--settings").contains("guard-paths.py"));
-        assert!(env.is_empty());
+        assert_eq!(flag(&opts, "--disallowedTools"), "Edit Write NotebookEdit Agent WebFetch WebSearch mcp__claude-in-chrome__*");
+        assert!(flag(&opts, "--settings").contains("guard-paths.py") && flag(&opts, "--settings").contains("guard-bash.py"));
+        assert_eq!(env.len(), 1, "o ambiente das travas vem de quem chama");
         assert!(matches!(plan_session(Some("s1"), false), Session::Resume(id) if id == "s1"), "o painel continua a conversa");
         assert!(matches!(plan_session(None, false), Session::New(_)));
     }
@@ -606,7 +651,7 @@ mod tests {
     fn chat_nao_confiavel_sem_bash_e_com_o_guarda_de_caminhos() {
         let wt = Path::new("/dados/runs/r1/chat-wt");
         let rel = [related_dir("/dados/runs/r1/chat-related/acme-front")];
-        let (opts, env) = chat_cli(&info(), wt, &rel, true, Some(Path::new("/dados")));
+        let (opts, env) = chat_cli(&info(), vec![], wt, &rel, true, Some(Path::new("/dados")));
         let allowed = flag(&opts, "--allowedTools");
         assert_eq!(allowed, "Read Grep Glob ToolSearch mcp__atlassian__getJiraIssue");
         assert!(!opts.iter().any(|o| o.contains("Bash(")), "nenhum padrão de Bash: {opts:?}");
@@ -626,6 +671,7 @@ mod tests {
             ]
         );
         assert_eq!(get(super::super::PATH_DENY_ENV).unwrap(), vec!["/dados"]);
+        assert!(env.contains(&(super::super::JIRA_KEY_ENV.to_owned(), "PROJ-1".to_owned())), "só o card do PR");
         // sessão descartável mesmo com a do painel gravada
         assert!(matches!(plan_session(Some("sessao-do-painel"), true), Session::Ephemeral));
         assert!(matches!(plan_session(None, true), Session::Ephemeral));

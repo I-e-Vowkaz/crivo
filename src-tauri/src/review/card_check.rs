@@ -57,7 +57,7 @@ pub fn load(run_dir: &Path) -> Option<CardCheck> {
     serde_json::from_slice(&std::fs::read(run_dir.join(FILE)).ok()?).ok()
 }
 
-/// Roda o `card-checker` e grava o `card-check.json`. Devolve o custo.
+/// Roda o `card-checker` e grava o `card-check.json`.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn run(
     ctx: &Ctx,
@@ -69,7 +69,7 @@ pub(super) async fn run(
     findings: &[Value],
     other_dirs: &[&Path],
     other_text: Option<&str>,
-) -> AppResult<f64> {
+) -> AppResult<()> {
     ctx.check_cancel()?;
     let label = "Sonnet conferindo os critérios do card";
     ctx.stage(label);
@@ -108,8 +108,7 @@ pub(super) async fn run(
         env_extra: vec![cache_5m()],
         timeout: TIMEOUT,
     };
-    let out = ctx.run_claude(spec, label, |l| ctx.log(&l)).await?;
-    let cost = out.result.as_ref().and_then(|r| r.get("total_cost_usd")).and_then(Value::as_f64).unwrap_or(0.0);
+    let out = ctx.run_optional(spec, label, |l| ctx.log(&l)).await?;
     let so = out.result.as_ref().and_then(|r| r.get("structured_output")).cloned();
     let check = match (out.status, so) {
         (Status::Completed, Some(so)) => {
@@ -133,7 +132,7 @@ pub(super) async fn run(
         }
     };
     std::fs::write(ctx.run_dir.join(FILE), serde_json::to_vec_pretty(&check)?)?;
-    Ok(cost)
+    Ok(())
 }
 
 /// Os achados que continuam valendo, com a decisão do Opus (gravada no banco pela auditoria).

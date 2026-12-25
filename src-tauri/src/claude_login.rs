@@ -45,6 +45,11 @@ pub fn says_signed_out(text: &str) -> bool {
     ["please run /login", "not logged in", "oauth token has expired", "failed to authenticate", "invalid api key"].iter().any(|k| low.contains(k))
 }
 
+/// A última execução foi recusada por falta de login?
+pub fn refused() -> bool {
+    REFUSED.load(Ordering::SeqCst)
+}
+
 /// O resultado de uma execução do Claude: o `auth status` pode dizer que há login quando a
 /// credencial guardada já não vale, e só a execução descobre.
 pub fn note_run(refused: bool) {

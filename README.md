@@ -128,7 +128,7 @@ Tudo que depende do Bitbucket ou do GitHub fica em `src-tauri/src/hosting/`. O `
 - Só o backend usa os tokens; os agentes recebem conteúdo, nunca credenciais. Os logs passam por um filtro que mascara segredos.
 - A correção de comentários é a única parte que grava código: só no worktree dela, só o que você aprovou, sem force e nunca em branch protegida.
 - No app, nada é publicado sem o seu clique, a não ser que você ligue a publicação automática do webhook. O `serve` publica comentários sozinho. Pedir mudanças exige sempre um clique.
-- Antes de sair, o texto passa por um filtro que mascara os segredos conhecidos e segura o que parecer credencial.
+- Antes de sair, o texto passa por um filtro que mascara os segredos conhecidos e o que parecer credencial.
 
 ## Custo
 

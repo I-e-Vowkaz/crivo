@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref } from "vue";
+import { computed, onMounted, ref } from "vue";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { api, cardUrl, errorText, events, formatDate, taskNotice, type Pr, type SyncResult } from "../api";
+import { useLive } from "../live";
 import ReviewPanel from "./ReviewPanel.vue";
 import SieveScene from "./SieveScene.vue";
 
@@ -15,7 +16,7 @@ const error = ref("");
 const open = ref<{ pr: Pr; runId: string } | null>(null);
 const notice = ref("");
 const checkingOut = ref<number | null>(null);
-const unlisten: (() => void)[] = [];
+const live = useLive();
 
 async function load() {
   try {
@@ -63,16 +64,19 @@ async function review(pr: Pr, force = false) {
   }
   confirmRepeat.value = null;
   // o par também começa agora: o botão dele fica travado até a lista recarregar
-  starting.value = pr.peer ? [pr.id, pr.peer.id] : [pr.id];
+  const ids = pr.peer ? [pr.id, pr.peer.id] : [pr.id];
+  starting.value = [...starting.value, ...ids];
+  const before = open.value?.runId;
   try {
     const r = await api.reviewStartTask(pr.id);
-    open.value = { pr, runId: r.run_id };
+    // quem abriu outro painel enquanto o review começava fica nele
+    if (open.value?.runId === before) open.value = { pr, runId: r.run_id };
     notice.value = taskNotice(r);
     await load();
   } catch (e) {
     error.value = errorText(e);
   } finally {
-    starting.value = [];
+    starting.value = starting.value.filter((id) => !ids.includes(id));
   }
 }
 
@@ -164,20 +168,12 @@ const resting = computed(() => !!lastSync.value && !term.value && !error.value &
 const fetchWarnings = computed(() => (syncInfo.value?.repos ?? []).filter((r) => r.fetch_error));
 
 // a lista relê o banco sozinha: o timer das 10h atualiza com o app aberto
-let timer: ReturnType<typeof setInterval> | undefined;
-const onFocus = () => load();
-
 onMounted(async () => {
+  live.on(events.onReviewUpdate(() => load()));
+  live.every(30_000, load);
+  live.focus(load);
   await load();
-  unlisten.push(await events.onReviewUpdate(() => load()));
-  timer = setInterval(load, 30_000);
-  window.addEventListener("focus", onFocus);
-  if (!prs.value.length) sync();
-});
-onUnmounted(() => {
-  unlisten.forEach((u) => u());
-  if (timer) clearInterval(timer);
-  window.removeEventListener("focus", onFocus);
+  if (!prs.value.length && !live.gone()) sync();
 });
 </script>
 

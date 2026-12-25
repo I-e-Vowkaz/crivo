@@ -169,10 +169,32 @@ pub async fn github_use_gh(state: State<'_, AppState>) -> AppResult<GithubAccoun
 
 #[tauri::command]
 pub fn github_login() -> AppResult<()> {
-    std::process::Command::new("x-terminal-emulator")
-        .args(["-e", "gh", "auth", "login", "--hostname", "github.com", "--web", "--git-protocol", "https"])
-        .spawn().map_err(|e| AppError::Invalid(format!("não consegui abrir o terminal para gh auth login: {e}")))?;
-    Ok(())
+    // o `x-terminal-emulator` só existe no Debian e no Ubuntu
+    let terminals = [
+        ("x-terminal-emulator", "-e"),
+        ("ptyxis", "--"),
+        ("gnome-terminal", "--"),
+        ("kgx", "--"),
+        ("konsole", "-e"),
+        ("xfce4-terminal", "-x"),
+        ("kitty", "--"),
+        ("alacritty", "-e"),
+        ("foot", "--"),
+        ("xterm", "-e"),
+    ];
+    for (term, exec) in terminals {
+        let opened = std::process::Command::new(term)
+            .args([exec, "gh", "auth", "login", "--hostname", "github.com", "--web", "--git-protocol", "https"])
+            .spawn();
+        if let Ok(mut child) = opened {
+            // espera o terminal fechar, para ele não virar zumbi
+            std::thread::spawn(move || child.wait());
+            return Ok(());
+        }
+    }
+    Err(AppError::Invalid(
+        "não achei um terminal para abrir; rode você mesmo: gh auth login --hostname github.com --web --git-protocol https".into(),
+    ))
 }
 
 #[tauri::command]

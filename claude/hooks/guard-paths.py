@@ -9,6 +9,9 @@ os comentários do PR não são confiáveis. No review, o Bash passa pelo guard-
 - CRIVO_PATH_DENY: lista JSON de pastas sempre negadas, além das fixas do HOME (~/.config,
   ~/.claude, ~/.ssh, ~/.aws, ~/.gnupg, ~/.local/share/com.vowkaz.crivo).
 
+- CRIVO_JIRA_KEY: só no chat que responde comentário de fora. O getJiraIssue só lê este card (vazio:
+  nenhum).
+
 O caminho é resolvido de verdade (segue link simbólico, desfaz `..`, expande `~`). Uma área negada
 só é lida por uma raiz que fica dentro dela (a pasta da execução fica dentro da pasta de dados do
 app); uma raiz larga que a contém, como o HOME inteiro, não libera a área.
@@ -19,6 +22,7 @@ chamada e o stderr volta para o modelo como motivo.
 import json, os, sys
 
 TOOLS = {"Read", "Grep", "Glob", "LS", "NotebookRead"}
+JIRA_TOOL = "mcp__atlassian__getJiraIssue"
 PATH_KEYS = ("file_path", "path", "notebook_path")
 GLOB_CHARS = set("*?[{")
 HOME_DENY = (".config", ".claude", ".ssh", ".aws", ".gnupg", os.path.join(".local", "share", "com.vowkaz.crivo"))
@@ -92,6 +96,12 @@ def main():
     except ValueError:
         return deny("evento do hook ilegível")
     tool = ev.get("tool_name", "")
+    if tool == JIRA_TOOL:
+        only = os.environ.get("CRIVO_JIRA_KEY")
+        asked = (ev.get("tool_input") or {}).get("issueIdOrKey")
+        if only is None or (only and isinstance(asked, str) and asked.strip().upper() == only.upper()):
+            return 0
+        return deny("só o card deste PR pode ser lido")
     if tool not in TOOLS:
         return 0
     roots = json_list("CRIVO_PATH_ROOTS")

@@ -50,6 +50,7 @@ const COMMITTER_DENY: &str = "Bash(git push*) \
      Bash(git branch --delete*) Bash(git branch --move*) Bash(git branch --copy*) Bash(git branch --force*) \
      Bash(git branch --set-upstream*) Bash(git branch --unset-upstream*) Bash(git branch --edit-description*) \
      Bash(git checkout*) Bash(git switch*) Bash(git reset*) Bash(git update-ref*) Bash(git commit --amend*) \
+     Bash(git diff*--output*) Bash(git log*--output*) \
      Edit Write NotebookEdit Agent";
 
 fn key(fix_id: &str) -> String {
@@ -824,9 +825,7 @@ fn check_previous(host: &Host, prev: &Previous, force: bool) -> AppResult<()> {
 }
 
 fn create_session(host: &Host, t: &Target) -> AppResult<String> {
-    if git::is_protected(&t.branch) {
-        return Err(AppError::Invalid(format!("recusado: a branch {} é protegida", t.branch)));
-    }
+    t.ensure_writable()?;
     let state = host.state();
     let fix_id = new_id();
     let run_dir = state.db_path.parent().unwrap().join("fixes").join(&fix_id);
@@ -1634,6 +1633,25 @@ pub fn approve(host: &Host, comment_id: i64) -> AppResult<Vec<String>> {
 
 // ---------------- commit, push e avanço da branch local ----------------
 
+impl Target {
+    /// A branch pode receber o commit? A `main` de um fork é do autor, não a protegida daqui.
+    fn ensure_writable(&self) -> AppResult<()> {
+        let fork = self.repo.as_ref().filter(|r| {
+            !self.source_repo.is_empty() && !self.source_repo.eq_ignore_ascii_case(&format!("{}/{}", r.owner, r.slug))
+        });
+        match fork {
+            Some(r) if !r.kind.fetches_forks() => Err(AppError::Invalid(format!(
+                "a PR {} vem de um fork, e o clone só tem as branches do repositório de destino; corrija pelo fork",
+                r.label(self.bb_id)
+            ))),
+            None if git::is_protected(&self.branch) => {
+                Err(AppError::Invalid(format!("recusado: a branch {} é protegida", self.branch)))
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
 /// Todos resolvidos → committer (Haiku). No PR, o app faz o push em seguida; na branch local,
 /// avança a branch (o push é `push_branch`). Em segundo plano.
 pub fn commit(host: Host, fix_id: String) -> AppResult<Running> {
@@ -1666,9 +1684,7 @@ pub fn commit(host: Host, fix_id: String) -> AppResult<Running> {
     if !rows.iter().any(|r| r.7) {
         return Err(AppError::Invalid("nenhuma sugestão foi aprovada: não há o que commitar".into()));
     }
-    if git::is_protected(&t.branch) {
-        return Err(AppError::Invalid(format!("recusado: a branch {} é protegida", t.branch)));
-    }
+    t.ensure_writable()?;
     claim(&host, &fix_id)?;
     let ctl = Arc::new(RunCtl::default());
     {
@@ -1689,8 +1705,8 @@ pub fn commit(host: Host, fix_id: String) -> AppResult<Running> {
         .filter(|r| r.7)
         .map(|r| {
             let place = if r.2.is_empty() { String::new() } else { format!(", {}{}", r.2, r.3.map(|l| format!(":{l}")).unwrap_or_default()) };
-            let body: String = r.4.chars().take(240).collect();
-            format!("- C{} ({}{place}): \"{}\" → {}", r.0, r.1, body.replace('\n', " "), r.5.replace('\n', " "))
+            // sem o texto do comentário: quem comenta no PR não fala com o agente que tem o git na mão
+            format!("- C{}{place}: {}", r.0, r.5.replace('\n', " "))
         })
         .collect();
     let task = tauri::async_runtime::spawn(async move {
@@ -1736,16 +1752,20 @@ async fn commit_and_finish(
     let head = git::run(&wt, &["rev-parse", "HEAD"]).await?;
     if !dirty.is_empty() {
         set_stage(host, fix_id, t, "committer (Haiku) criando o commit");
-        run_committer(host, fix_id, s, t, summary, ctl.clone(), &log).await?;
-        let new_head = git::run(&wt, &["rev-parse", "HEAD"]).await?;
-        if new_head == head {
-            return Err(AppError::Invalid("o committer não criou o commit; veja o log".into()));
-        }
-        let left = git::run(&wt, &["status", "--porcelain"]).await?;
-        if !left.is_empty() {
-            return Err(AppError::Invalid(format!(
-                "o commit foi criado, mas ficaram arquivos de fora; nada foi enviado. Arquivos:\n{left}"
-            )));
+        git::run(&wt, &["add", "-A"]).await?;
+        let staged = git::run(&wt, &["diff", "--cached", "--name-only", "--no-renames", "-z"]).await?;
+        let tree = git::run(&wt, &["write-tree"]).await?;
+        let refused = match run_committer(host, fix_id, s, t, summary, ctl.clone(), &log).await {
+            Ok(()) => bad_commit(host, &wt, &head, &staged).await.unwrap_or_else(|e| Some(e.to_string())),
+            Err(e) => Some(e.to_string()),
+        };
+        if let Some(why) = refused {
+            // volta ao que a pessoa aprovou, sem commit e sem o que o agente deixou no worktree: senão
+            // a próxima tentativa enviaria a sobra como parte da correção
+            git::run(&wt, &["reset", "-q", "--soft", &head]).await?;
+            git::run(&wt, &["read-tree", "--reset", "-u", &tree]).await?;
+            git::run(&wt, &["clean", "-fdq"]).await?;
+            return Err(AppError::Invalid(format!("nada foi commitado nem enviado: {why}")));
         }
     } else if head == base {
         return Err(AppError::Invalid("não há alteração no worktree para commitar".into()));
@@ -1758,6 +1778,9 @@ async fn commit_and_finish(
         set_stage(host, fix_id, t, &format!("push para {}", t.branch));
         let rr = t.repo.as_ref().ok_or_else(|| AppError::Invalid("correção de PR sem repositório".into()))?;
         let provider = crate::hosting::Provider::connect(rr.kind, &host.state().db, host.state().secrets.as_ref()).await?;
+        if provider.pr_state(rr, t.bb_id).await? != crate::cleanup::PrState::Open {
+            return Err(AppError::Invalid(format!("a PR não está mais aberta; o commit {short} continua no worktree e nada foi enviado")));
+        }
         let pushed = provider.push(&wt, &t.source_repo, &t.branch).await;
         pushed.map_err(|e| {
             AppError::Invalid(format!(
@@ -1774,6 +1797,34 @@ async fn commit_and_finish(
         log(&format!("branch {} agora em {short} {subject}", t.branch));
     }
     Ok((sha, subject))
+}
+
+/// O commit do agente é o que o app preparou? Um commit só, sobre a base, com os mesmos arquivos
+/// (o conteúdo pode mudar: hook que formata), e sem credencial na mensagem.
+async fn bad_commit(host: &Host, wt: &Path, head: &str, staged: &str) -> AppResult<Option<String>> {
+    if git::run(wt, &["rev-parse", "HEAD"]).await? == head {
+        return Ok(Some("o committer não criou o commit; veja o log".into()));
+    }
+    let parents = git::run(wt, &["log", "-1", "--format=%P"]).await?;
+    if parents != head {
+        return Ok(Some("o committer mexeu no histórico em vez de criar um commit só".into()));
+    }
+    let files = git::run(wt, &["diff", "--name-only", "--no-renames", "-z", head, "HEAD"]).await?;
+    if files != staged {
+        return Ok(Some("os arquivos do commit não são os da correção".into()));
+    }
+    let left = git::run(wt, &["status", "--porcelain"]).await?;
+    if !left.is_empty() {
+        return Ok(Some(format!("ficaram arquivos fora do commit:\n{left}")));
+    }
+    let message = git::run(wt, &["log", "-1", "--format=%B"]).await?;
+    let secrets = review::outgoing::outgoing_secrets(host.state().secrets.as_ref())?;
+    let refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
+    Ok(match review::redact_outgoing(&message, &refs) {
+        Ok(clean) if clean == message => None,
+        Ok(_) => Some("a mensagem traz um segredo".into()),
+        Err(why) => Some(why),
+    })
 }
 
 async fn run_committer(

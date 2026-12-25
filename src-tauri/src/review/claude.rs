@@ -72,7 +72,8 @@ pub struct Limit {
 /// Reconhece a mensagem de limite de uso. Só deve ser usado com execuções que **falharam**:
 /// uma resposta normal pode falar de "limit" no código.
 pub fn detect_limit(text: &str) -> Option<Limit> {
-    let low = text.to_lowercase();
+    // só ASCII: `to_lowercase` pode mudar o tamanho do texto, e o índice abaixo é usado no original
+    let low = text.to_ascii_lowercase();
     const KEYS: [&str; 8] = [
         "usage limit",
         "limit reached",
@@ -101,6 +102,8 @@ pub fn detect_limit(text: &str) -> Option<Limit> {
 pub struct Outcome {
     /// Preenchido quando a execução falhou por limite de uso do Claude.
     pub limit: Option<Limit>,
+    /// Falhou porque o Claude Code está sem login.
+    pub signed_out: bool,
     pub status: Status,
     /// Evento `result` final (traz `structured_output`, `total_cost_usd`...).
     pub result: Option<Value>,
@@ -398,14 +401,17 @@ async fn run_with(bin: &Path, spec: Spec, ctl: Arc<RunCtl>, on_line: impl Fn(Str
         .process_group(0)
         .kill_on_drop(false);
     if ctl.is_cancelled() {
-        return Ok(Outcome { limit: None, status: Status::Cancelled, result: None, exit_code: None, stderr_tail: String::new(), subagents: vec![] });
+        return Ok(Outcome { limit: None, signed_out: false, status: Status::Cancelled, result: None, exit_code: None, stderr_tail: String::new(), subagents: vec![] });
     }
+    let mut log = tokio::fs::File::create(&events_path).await?;
     let mut child = cmd.spawn().map_err(|e| AppError::Invalid(format!("não consegui iniciar o claude: {e}")))?;
     let pid = child.id().map(|p| p as i32).unwrap_or(0);
     ctl.pid.store(pid, Ordering::SeqCst);
+    if ctl.is_cancelled() {
+        ctl.cancel(); // pedido entre a conferência acima e o registro do pid: ninguém tinha a quem sinalizar
+    }
 
     let started = Instant::now();
-    let mut log = tokio::fs::File::create(&events_path).await?;
     let stdout = child.stdout.take().expect("stdout piped");
     let mut lines = BufReader::new(stdout).lines();
     let mut agents = Agents::default();
@@ -445,8 +451,27 @@ async fn run_with(bin: &Path, spec: Spec, ctl: Arc<RunCtl>, on_line: impl Fn(Str
     };
     let timed_out = tokio::time::timeout(spec.timeout, read).await.is_err();
     if timed_out {
-        on_line(format!("tempo limite de {} min atingido; cancelando", spec.timeout.as_secs() / 60));
-        ctl.cancel();
+        // encerra só este processo: o `ctl` é do review inteiro, e uma etapa opcional que estoura o
+        // prazo não o cancela. O `claude` ainda pode dizer quanto gastou ao sair.
+        on_line(format!("tempo limite de {} min atingido; encerrando", spec.timeout.as_secs() / 60));
+        let drain = async {
+            while let Ok(Some(line)) = lines.next_line().await {
+                if let Ok(ev) = serde_json::from_str::<Value>(&line)
+                    && ev.get("type").and_then(Value::as_str) == Some("result")
+                {
+                    let _ = tokio::fs::write(&result_path, serde_json::to_vec_pretty(&ev).unwrap_or_default()).await;
+                    result = Some(ev);
+                }
+            }
+        };
+        tokio::join!(
+            proc::escalate(pid, (First::Pid(pid), libc::SIGINT), &CANCEL_STEPS),
+            tokio::time::timeout(Duration::from_secs(20), drain),
+            // colhe o processo assim que ele sai: um zumbi conta como vivo e a escalada esperaria à toa
+            child.wait(),
+        )
+        .1
+        .ok();
     } else if lingered {
         let text = format!(
             "resultado entregue e o claude não saiu em {} s; encerrando o processo",
@@ -454,7 +479,11 @@ async fn run_with(bin: &Path, spec: Spec, ctl: Arc<RunCtl>, on_line: impl Fn(Str
         );
         let _ = log.write_all(format!("+{:5.0}s {text}\n", started.elapsed().as_secs_f64()).as_bytes()).await;
         on_line(format!("+{:5.0}s {text}", started.elapsed().as_secs_f64()));
-        proc::escalate(pid, (First::Group(pid), libc::SIGTERM), &[(Duration::from_secs(5), libc::SIGKILL)]).await;
+        let kill = [(Duration::from_secs(5), libc::SIGKILL)];
+        let _ = tokio::join!(
+            proc::escalate(pid, (First::Group(pid), libc::SIGTERM), &kill),
+            child.wait(),
+        );
     }
     let exit = child.wait().await.ok().and_then(|s| s.code());
     ctl.pid.store(0, Ordering::SeqCst);
@@ -473,10 +502,12 @@ async fn run_with(bin: &Path, spec: Spec, ctl: Arc<RunCtl>, on_line: impl Fn(Str
         Status::Failed
     };
     let subagents = agents.names.into_values().collect();
+    let mut signed_out = false;
     let limit = if status == Status::Failed {
         let said = result.as_ref().and_then(|r| r.get("result")).and_then(Value::as_str).unwrap_or("");
         let text = format!("{said}\n{stderr_tail}");
-        if claude_login::says_signed_out(&text) {
+        signed_out = claude_login::says_signed_out(&text);
+        if signed_out {
             claude_login::note_run(true);
         }
         detect_limit(&text)
@@ -486,7 +517,7 @@ async fn run_with(bin: &Path, spec: Spec, ctl: Arc<RunCtl>, on_line: impl Fn(Str
         }
         None
     };
-    Ok(Outcome { limit, status, result, exit_code: exit, stderr_tail, subagents })
+    Ok(Outcome { limit, signed_out, status, result, exit_code: exit, stderr_tail, subagents })
 }
 
 #[cfg(test)]
@@ -567,6 +598,20 @@ exit 0"#,
         assert_eq!(out.status, Status::Completed);
         assert_eq!(out.exit_code, Some(0), "não podia ter sido encerrado no resultado parcial");
         assert_eq!(out.result.unwrap()["result"], "final");
+    }
+
+    /// O prazo de uma etapa opcional não pode cancelar o review inteiro.
+    #[tokio::test]
+    async fn prazo_encerra_so_o_processo() {
+        let dir = test_dir("prazo");
+        let bin = fake_claude(&dir, "exec sleep 600");
+        let ctl = Arc::new(RunCtl::default());
+        let spec = Spec { timeout: Duration::from_millis(300), ..spec(&dir) };
+        let t = Instant::now();
+        let out = run_with(&bin, spec, ctl.clone(), |_| {}).await.unwrap();
+        assert_eq!(out.status, Status::TimedOut);
+        assert!(!ctl.is_cancelled());
+        assert!(t.elapsed() < Duration::from_secs(10), "levou {:?}", t.elapsed());
     }
 
     #[test]
@@ -672,6 +717,8 @@ exit 0"#,
         assert_eq!(l.reset_text.as_deref(), Some("resets 3pm (America/Sao_Paulo)"));
         assert!(detect_limit("5-hour limit reached ∙ resets 11am").is_some());
         assert!(detect_limit("API Error: 429 {\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\"}}").is_some());
+        // `İ` cresce ao virar minúscula: o índice não pode sair do lugar
+        assert!(detect_limit("İİİ usage limit — ção reset").is_some());
         assert_eq!(detect_limit("erro de parse no arquivo app.php"), None);
         assert_eq!(detect_limit("Error: max turns reached"), None);
     }

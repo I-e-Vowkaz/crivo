@@ -98,7 +98,7 @@ pub fn load(run_dir: &Path) -> Option<Delivery> {
     serde_json::from_slice(&std::fs::read(run_dir.join(FILE)).ok()?).ok()
 }
 
-/// Roda o `delivery-reporter` e grava o `delivery.json`. Devolve o custo.
+/// Roda o `delivery-reporter` e grava o `delivery.json`.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn run(
     ctx: &Ctx,
@@ -110,7 +110,7 @@ pub(super) async fn run(
     findings: &[Value],
     other_dirs: &[&Path],
     other_text: Option<&str>,
-) -> AppResult<f64> {
+) -> AppResult<()> {
     ctx.check_cancel()?;
     let label = "Sonnet relatando a entrega do PR";
     ctx.stage(label);
@@ -170,8 +170,7 @@ pub(super) async fn run(
         env_extra: vec![cache_5m()],
         timeout: TIMEOUT,
     };
-    let out = ctx.run_claude(spec, label, |l| ctx.log(&l)).await?;
-    let cost = out.result.as_ref().and_then(|r| r.get("total_cost_usd")).and_then(Value::as_f64).unwrap_or(0.0);
+    let out = ctx.run_optional(spec, label, |l| ctx.log(&l)).await?;
     let so = out.result.as_ref().and_then(|r| r.get("structured_output")).cloned();
     let mut report = match (out.status, so.as_ref().and_then(parse)) {
         (Status::Completed, Some(mut report)) => {
@@ -201,7 +200,7 @@ pub(super) async fn run(
     };
     report.card_key = card_key.map(str::to_owned);
     std::fs::write(ctx.run_dir.join(FILE), serde_json::to_vec_pretty(&report)?)?;
-    Ok(cost)
+    Ok(())
 }
 
 fn all_refs(d: &mut Delivery) -> impl Iterator<Item = &mut Vec<Ref>> {

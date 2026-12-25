@@ -379,19 +379,10 @@ async fn main(cli: Arc<CliHost>, a: Args) -> i32 {
         return 2;
     }
     // Ctrl+C ou SIGTERM: cancela o Claude (o fix grava o estado) e espera
-    let watcher_cli = cli.clone();
-    let watcher = tauri::async_runtime::spawn(async move {
-        loop {
-            if STOP.load(Ordering::SeqCst) {
-                eprintln!("cancelando…");
-                for ctl in watcher_cli.state.reviews.lock().unwrap().values() {
-                    ctl.cancel();
-                }
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        }
-    });
+    if STOP.load(Ordering::SeqCst) {
+        return 130;
+    }
+    let watcher = super::cancel_on_stop(cli.clone());
 
     let mut outcomes = Vec::new();
     let mut code = 0;

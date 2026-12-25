@@ -28,7 +28,7 @@ pub enum PrState {
 
 impl PrState {
     /// O `state` do banco; `None` enquanto está aberto.
-    fn closed(self) -> Option<&'static str> {
+    pub(crate) fn closed(self) -> Option<&'static str> {
         match self {
             PrState::Open => None,
             PrState::Merged => Some("MERGED"),

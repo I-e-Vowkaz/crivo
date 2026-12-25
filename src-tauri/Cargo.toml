@@ -26,7 +26,7 @@ rusqlite = { version = "0.43.0", features = ["bundled"] }
 keyring = "4.2.0"
 thiserror = "2.0.21"
 reqwest = { version = "0.13.5", features = ["json", "query"] }
-tokio = { version = "1.54.1", features = ["io-util", "macros", "net", "process", "rt", "sync", "time"] }
+tokio = { version = "1.54.1", features = ["io-util", "macros", "net", "process", "rt", "signal", "sync", "time"] }
 libc = "0.2.191"
 tauri-plugin-clipboard-manager = "2.5.0"
 uuid = { version = "1.29.3", features = ["v4"] }
@@ -42,7 +42,6 @@ hyper-util = { version = "0.1.22", features = ["tokio"] }
 codegen-units = 1
 lto = true
 opt-level = 3
-panic = "abort"
 strip = true
 
 [dev-dependencies]

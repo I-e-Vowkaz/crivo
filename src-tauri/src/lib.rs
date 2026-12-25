@@ -79,6 +79,43 @@ fn run_sync_headless() -> i32 {
     }
 }
 
+/// A trava da janela, ou `None` se outra já está aberta (que é chamada para a frente). O sistema
+/// solta a trava quando o processo morre.
+fn only_instance(dir: &std::path::Path) -> std::io::Result<Option<std::fs::File>> {
+    std::fs::create_dir_all(dir)?;
+    let f = std::fs::File::options().create(true).truncate(false).write(true).open(dir.join("app.lock"))?;
+    match f.try_lock() {
+        Ok(()) => Ok(Some(f)),
+        Err(std::fs::TryLockError::WouldBlock) => {
+            let _ = std::os::unix::net::UnixStream::connect(dir.join(APP_SOCKET));
+            eprintln!("o app já está aberto");
+            Ok(None)
+        }
+        Err(std::fs::TryLockError::Error(e)) => Err(e),
+    }
+}
+
+/// Cada conexão neste socket é alguém que abriu o app de novo: a janela que existe vem para a frente.
+/// (Sinal não serve: o WebKit usa o SIGUSR1 e cai se ele vem de fora.)
+const APP_SOCKET: &str = "app.sock";
+
+fn show_when_called(app: tauri::AppHandle, dir: &std::path::Path) -> std::io::Result<()> {
+    let path = dir.join(APP_SOCKET);
+    // só o dono da trava chega aqui: um socket que já existe é de um processo que morreu
+    let _ = std::fs::remove_file(&path);
+    let listener = tauri::async_runtime::block_on(async { tokio::net::UnixListener::bind(&path) })?;
+    tauri::async_runtime::spawn(async move {
+        while listener.accept().await.is_ok() {
+            for w in app.webview_windows().values() {
+                let _ = w.unminimize();
+                let _ = w.show();
+                let _ = w.set_focus();
+            }
+        }
+    });
+    Ok(())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     // `-p <branch>`: review pelo terminal, como o `claude -p` (vem antes do `--sync`, que lá
@@ -118,10 +155,30 @@ pub fn run() {
     if args.iter().any(|a| a == "--sync") {
         std::process::exit(run_sync_headless());
     }
+    // uma janela por pasta de dados: a segunda marcaria como interrompidos os reviews da primeira
+    let _instance = match only_instance(&data_dir_headless()) {
+        Ok(Some(lock)) => Some(lock),
+        Ok(None) => return,
+        Err(e) => {
+            eprintln!("aviso: sem a trava de janela única: {e}");
+            None
+        }
+    };
+    let has_lock = _instance.is_some();
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_clipboard_manager::init())
-        .setup(|app| {
+        .plugin(
+            // a janela só mostra o próprio app: um link do texto de um PR não pode tomar o lugar dele
+            tauri::plugin::Builder::<_, ()>::new("only-app")
+                .on_navigation(|_, url| {
+                    url.scheme() == "tauri"
+                        || url.host_str() == Some("tauri.localhost")
+                        || (cfg!(debug_assertions) && url.host_str() == Some("localhost"))
+                })
+                .build(),
+        )
+        .setup(move |app| {
             // ~/.local/share/<identifier>/ no Linux. Só o usuário lê: o banco tem metadados de PRs.
             let dir = data_dir_headless();
             std::fs::create_dir_all(&dir)?;
@@ -129,6 +186,9 @@ pub fn run() {
             {
                 use std::os::unix::fs::PermissionsExt;
                 std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+            }
+            if has_lock && let Err(e) = show_when_called(app.handle().clone(), &dir) {
+                eprintln!("aviso: abrir o app de novo não vai trazer a janela para a frente: {e}");
             }
             std::fs::write(dir.join(APP_PID_FILE), std::process::id().to_string())?;
             let db_path = dir.join("app.db");
@@ -144,7 +204,8 @@ pub fn run() {
                 fix::mark_interrupted(&conn)?;
                 // worktrees do chat de sessões anteriores
                 let (runs_dir, root) = (dir.join("runs"), review::repos_root(&conn)?);
-                tauri::async_runtime::spawn(review::chat::cleanup_worktrees(runs_dir, root));
+                let stale = review::chat::stale_worktrees(&runs_dir);
+                tauri::async_runtime::spawn(review::chat::cleanup_worktrees(stale, root));
             } else {
                 eprintln!(
                     "aviso: o serve ou um review-open está rodando (review-open.lock); a abertura não marca execuções \

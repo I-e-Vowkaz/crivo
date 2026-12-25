@@ -84,6 +84,10 @@ pub struct Api {
     requests: AtomicU32,
 }
 
+/// Tentativas de uma leitura, e quanto o app aceita esperar entre elas.
+const GET_TRIES: u32 = 3;
+const MAX_WAIT: Duration = Duration::from_secs(60);
+
 impl Api {
     pub fn new(token: String) -> AppResult<Self> {
         Self::with_base(&api_base(), token)
@@ -93,6 +97,7 @@ impl Api {
     pub fn with_base(base: &str, token: String) -> AppResult<Self> {
         let http = Client::builder()
             .timeout(Duration::from_secs(60))
+            .connect_timeout(Duration::from_secs(10))
             .user_agent(concat!("crivo/", env!("CARGO_PKG_VERSION")))
             .build()
             .map_err(|e| AppError::Invalid(e.to_string()))?;
@@ -117,6 +122,27 @@ impl Api {
         if !path.starts_with('/') || path.starts_with("//") || path.contains("..") {
             return Err(AppError::Invalid("caminho inválido para API GitHub".into()));
         }
+        // só leitura repete: um POST pode ter sido gravado antes de a resposta se perder
+        let tries = if method == Method::GET { GET_TRIES } else { 1 };
+        for n in 1.. {
+            match self.once(method.clone(), path, body).await {
+                Err((_, Some(wait))) if n < tries => {
+                    let backoff = Duration::from_millis(500 * 4u64.pow(n - 1));
+                    tokio::time::sleep(backoff.max(wait)).await;
+                }
+                r => return r.map_err(|(e, _)| e),
+            }
+        }
+        unreachable!("o laço só sai pelo return")
+    }
+
+    /// Uma tentativa. O erro que pode passar sozinho vem com quanto o servidor pediu para esperar.
+    async fn once<T: DeserializeOwned>(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Result<T, (AppError, Option<Duration>)> {
         let mut req = self
             .http
             .request(method, format!("{}{path}", self.base))
@@ -130,14 +156,19 @@ impl Api {
         let res = req
             .send()
             .await
-            .map_err(|e| AppError::Invalid(format!("GitHub: {e}")))?;
+            .map_err(|e| (AppError::Invalid(format!("GitHub: {e}")), Some(Duration::ZERO)))?;
         let status = res.status();
         if !status.is_success() {
-            return Err(AppError::Invalid(format!("GitHub HTTP {status} em {path}")));
+            let wait = res.headers().get("retry-after").and_then(|v| v.to_str().ok()).and_then(|v| v.parse().ok()).map(Duration::from_secs);
+            // o limite de taxa também vem como 403, sempre com `retry-after`
+            let again = (status.is_server_error() || status.as_u16() == 429 || (status.as_u16() == 403 && wait.is_some()))
+                && wait.is_none_or(|w| w <= MAX_WAIT);
+            let e = AppError::Invalid(format!("GitHub HTTP {status} em {path}"));
+            return Err((e, again.then(|| wait.unwrap_or_default())));
         }
         res.json()
             .await
-            .map_err(|e| AppError::Invalid(format!("resposta GitHub inválida: {e}")))
+            .map_err(|e| (AppError::Invalid(format!("resposta GitHub inválida: {e}")), None))
     }
 
     pub async fn get<T: DeserializeOwned>(&self, path: &str) -> AppResult<T> {
@@ -154,9 +185,27 @@ impl Api {
                 "/search/issues?q=is%3Apr+is%3Aopen+repo%3A{owner}%2F{repo}+reviewed-by%3A%40me&per_page=100&page={page}"
             );
             let res: Value = self.get(&path).await?;
+            if res.get("incomplete_results").and_then(Value::as_bool) == Some(true) {
+                return Err(AppError::Invalid("a busca do GitHub veio incompleta".into()));
+            }
             let items = res.get("items").and_then(Value::as_array).cloned().unwrap_or_default();
             out.extend(items.iter().filter_map(|i| i.get("number").and_then(Value::as_i64)));
             if items.len() < 100 {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    /// Todos os reviews do PR, do mais antigo para o mais novo: a situação atual está no fim.
+    pub async fn reviews(&self, owner: &str, repo: &str, number: i64) -> AppResult<Vec<Value>> {
+        let mut out = Vec::new();
+        for page in 1..=100 {
+            let path = format!("/repos/{owner}/{repo}/pulls/{number}/reviews?per_page=100&page={page}");
+            let batch: Vec<Value> = self.get(&path).await?;
+            let last = batch.len() < 100;
+            out.extend(batch);
+            if last {
                 break;
             }
         }
@@ -304,12 +353,7 @@ pub async fn sync_repo(
         if reviewed.as_ref().is_some_and(|set| !mine && !requested && !set.contains(&pr.number)) {
             continue;
         }
-        let reviews: Vec<Value> = api
-            .get(&format!(
-                "/repos/{owner}/{repo}/pulls/{}/reviews?per_page=100",
-                pr.number
-            ))
-            .await?;
+        let reviews = api.reviews(owner, repo, pr.number).await?;
         let by_me = reviews.iter().any(|r| r.pointer("/user/id").and_then(Value::as_i64) == Some(me.id));
         if !every && reviewed.is_none() && !mine && !requested && !by_me {
             continue;
@@ -441,8 +485,8 @@ pub async fn open_threads(
                     path: first.get("path").and_then(Value::as_str).map(str::to_owned),
                     line: first
                         .get("line")
-                        .or_else(|| first.get("originalLine"))
-                        .and_then(Value::as_i64),
+                        .and_then(Value::as_i64)
+                        .or_else(|| first.get("originalLine").and_then(Value::as_i64)),
                     outdated: first.get("line").is_none_or(Value::is_null),
                     url: first.get("url").and_then(Value::as_str).map(str::to_owned),
                     created_on: first
@@ -528,8 +572,35 @@ pub async fn open_threads(
             break;
         }
     }
+    out.extend(review_bodies(&api.reviews(owner, repo, number).await?, me));
     Ok(out)
 }
+
+/// O texto geral dos reviews dos outros (o "pediu mudanças porque…"). O id é de outra sequência:
+/// fica abaixo dos comentários da conversa, que são negativos.
+fn review_bodies(reviews: &[Value], me: &str) -> Vec<crate::hosting::Thread> {
+    let text = |r: &Value, p: &str| r.pointer(p).and_then(Value::as_str).unwrap_or("").to_owned();
+    reviews
+        .iter()
+        .filter(|r| !matches!(text(r, "/state").as_str(), "PENDING" | "DISMISSED"))
+        .filter(|r| !text(r, "/body").trim().is_empty() && text(r, "/user/login") != me)
+        .filter_map(|r| {
+            Some(crate::hosting::Thread {
+                id: -(1 << 52) - r.get("id")?.as_i64()?,
+                author: r.pointer("/user/login").and_then(Value::as_str).unwrap_or("?").to_owned(),
+                body: text(r, "/body"),
+                path: None,
+                line: None,
+                outdated: false,
+                url: r.get("html_url").and_then(Value::as_str).map(str::to_owned),
+                created_on: r.get("submitted_at").and_then(Value::as_str).map(str::to_owned),
+                replies: Vec::new(),
+            })
+        })
+        .collect()
+}
+
+const PUSH_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
 pub async fn push(repo_dir: &Path, full_name: &str, branch: &str, token: &str) -> AppResult<()> {
     let parts: Vec<&str> = full_name.split('/').collect();
@@ -540,9 +611,7 @@ pub async fn push(repo_dir: &Path, full_name: &str, branch: &str, token: &str) -
     };
     if parts.len() != 2
         || !parts.iter().all(|s| valid(s))
-        || !branch
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || "/._-".contains(c))
+        || crate::review::git::run(repo_dir, &["check-ref-format", &format!("refs/heads/{branch}")]).await.is_err()
     {
         return Err(AppError::Invalid(
             "destino GitHub inválido para push".into(),
@@ -555,8 +624,8 @@ pub async fn push(repo_dir: &Path, full_name: &str, branch: &str, token: &str) -
     )?;
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700))?;
-    let result = tokio::process::Command::new("git")
-        .args([
+    let mut cmd = tokio::process::Command::new("git");
+    cmd.args([
             "-c",
             "credential.helper=",
             "push",
@@ -566,11 +635,10 @@ pub async fn push(repo_dir: &Path, full_name: &str, branch: &str, token: &str) -
         .current_dir(repo_dir)
         .env("GIT_ASKPASS", &helper)
         .env("GIT_TERMINAL_PROMPT", "0")
-        .env("CRIVO_GH_TOKEN", token)
-        .output()
-        .await;
+        .env("CRIVO_GH_TOKEN", token);
+    let result = crate::review::git::output_within(&mut cmd, "push", PUSH_TIMEOUT).await;
     let _ = std::fs::remove_file(&helper);
-    let out = result.map_err(|e| AppError::Invalid(format!("git push GitHub: {e}")))?;
+    let out = result?;
     if !out.status.success() {
         return Err(AppError::Invalid(format!(
             "push GitHub recusado: {}",
@@ -600,6 +668,20 @@ mod tests {
                 "{bad}"
             );
         }
+    }
+
+    #[test]
+    fn texto_geral_do_review_entra_nos_comentarios() {
+        let r = |id: i64, state: &str, login: &str, body: &str| serde_json::json!({"id": id, "state": state, "user": {"login": login}, "body": body});
+        let all = [
+            r(1, "CHANGES_REQUESTED", "ana", "falta teste"),
+            r(2, "COMMENTED", "ana", " "),
+            r(3, "COMMENTED", "eu", "meu"),
+            r(4, "DISMISSED", "ana", "velho"),
+        ];
+        let got = review_bodies(&all, "eu");
+        assert_eq!(got.iter().map(|t| t.body.as_str()).collect::<Vec<_>>(), ["falta teste"]);
+        assert!(got[0].id < -(1 << 52));
     }
 
     #[test]

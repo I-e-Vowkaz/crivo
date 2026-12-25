@@ -225,6 +225,8 @@ pub struct PrForReview {
     pub dest_branch: String,
     pub source_sha: String,
     pub dest_sha: String,
+    /// O código vem de outro repositório (`owner/slug`).
+    pub fork: bool,
     /// Branch local (tela "Minhas branches"): sem PR; a ponta vem de `refs/heads/<branch>` e a
     /// base, de `origin/<dest_branch>`.
     pub local: bool,
@@ -233,7 +235,8 @@ pub struct PrForReview {
 fn load_pr(conn: &Connection, pr_id: i64) -> AppResult<PrForReview> {
     conn.query_row(
         "SELECT r.slug, p.bb_id, p.title, ifnull(p.description, ''), ifnull(p.author_name, ''),
-                p.url, p.source_branch, p.dest_branch, p.source_sha, p.dest_sha, r.provider, r.workspace
+                p.url, p.source_branch, p.dest_branch, p.source_sha, p.dest_sha, r.provider, r.workspace,
+                ifnull(p.source_repo, '') NOT IN ('') AND lower(p.source_repo) != lower(r.workspace || '/' || r.slug)
          FROM pull_requests p JOIN repositories r ON r.id = p.repository_id WHERE p.id = ?1",
         [pr_id],
         |r| {
@@ -249,6 +252,7 @@ fn load_pr(conn: &Connection, pr_id: i64) -> AppResult<PrForReview> {
                 dest_branch: r.get(7)?,
                 source_sha: r.get(8)?,
                 dest_sha: r.get(9)?,
+                fork: r.get(12)?,
                 local: false,
             })
         },
@@ -400,10 +404,19 @@ impl Ctx {
     }
 
     /// Grava a chamada (agente, modelo, custo, duração) na etapa atual: log, pipeline e aba Uso.
-    fn record_call(&self, name: &str, out: &claude::Outcome, took: Duration) {
+    /// O custo do review é a soma das chamadas, inclusive as que falharam e as repetidas.
+    fn record_call(&self, spec: &Spec, out: &claude::Outcome, took: Duration) {
+        let name = &spec.name;
         let r = out.result.as_ref();
+        let cost_usd = r.and_then(|r| r.get("total_cost_usd")).and_then(Value::as_f64).unwrap_or_else(|| {
+            let guess = if out.limit.is_some() || out.signed_out { 0.0 } else { estimated_cost(&spec.opts, took, spec.timeout) };
+            if guess > 0.0 {
+                self.log(&format!("{name}: encerrado sem dizer quanto gastou; conto US$ {guess:.2} (estimativa) no teto do dia"));
+            }
+            guess
+        });
         let call = usage::NewCall {
-            name: name.to_owned(),
+            name: name.clone(),
             model: usage::model_of(name, r),
             status: match out.status {
                 claude::Status::Completed => "completed",
@@ -412,11 +425,20 @@ impl Ctx {
                 claude::Status::TimedOut => "timed_out",
             }
             .to_owned(),
-            cost_usd: r.and_then(|r| r.get("total_cost_usd")).and_then(Value::as_f64).unwrap_or(0.0),
+            cost_usd,
             duration_ms: Some(took.as_millis() as i64),
             turns: r.and_then(|r| r.get("num_turns")).and_then(Value::as_i64),
         };
-        let _ = self.with_db(|c| usage::record_call(c, &self.run_id, &call));
+        let saved = self.with_db(|c| {
+            usage::record_call(c, &self.run_id, &call)?;
+            Ok(c.execute(
+                "UPDATE review_runs SET cost_usd = (SELECT sum(cost_usd) FROM run_calls WHERE run_id = ?1) WHERE id = ?1",
+                [&self.run_id],
+            )?)
+        });
+        if let Err(e) = saved {
+            self.log(&format!("AVISO: não consegui gravar o custo da chamada {name}: {e}"));
+        }
     }
 
     /// `claude::run` que, ao bater no limite de uso, pausa e repete a mesma etapa ao liberar.
@@ -424,21 +446,90 @@ impl Ctx {
     async fn run_claude(&self, mut spec: Spec, stage: &str, on_line: impl Fn(String) + Send + Sync) -> AppResult<claude::Outcome> {
         spec.prompt.push_str(UNTRUSTED_NOTICE);
         spec.env_extra.extend(path_env(self.state(), &self.run_dir, &self.repo, &spec.cwd));
-        for attempt in 1..=4 {
+        let first = std::time::Instant::now();
+        loop {
             self.wait_limit(stage).await?;
             let started = std::time::Instant::now();
             let out = claude::run(spec.clone(), self.ctl.clone(), &on_line).await?;
-            self.record_call(&spec.name, &out, started.elapsed());
+            self.record_call(&spec, &out, started.elapsed());
+            if out.signed_out {
+                return Err(AppError::Invalid(format!("{SIGNED_OUT}; entre na conta e rode de novo")));
+            }
             match &out.limit {
                 Some(l) => {
-                    self.log(&format!("limite de uso do Claude (tentativa {attempt}/4): {}", l.message));
+                    self.log(&format!("limite de uso do Claude: {}", l.message));
                     self.host.set_limit(l.clone());
+                    if first.elapsed() > LIMIT_PATIENCE {
+                        return Err(AppError::Invalid(format!(
+                            "{LIMIT_HELD} por mais de {} h; rode o review de novo mais tarde",
+                            LIMIT_PATIENCE.as_secs() / 3600
+                        )));
+                    }
                 }
                 None => return Ok(out),
             }
         }
-        Err(AppError::Invalid("o limite de uso do Claude continuou depois de 4 tentativas; rode o review de novo mais tarde".into()))
     }
+
+    /// `run_claude` de uma etapa que complementa o review: um erro vira `Failed`, para os achados que
+    /// já existem não se perderem. Só o cancelamento interrompe.
+    async fn run_optional(&self, spec: Spec, stage: &str, on_line: impl Fn(String) + Send + Sync) -> AppResult<claude::Outcome> {
+        match self.run_claude(spec, stage, on_line).await {
+            Err(e) if !self.ctl.is_cancelled() => {
+                self.log(&format!("AVISO: {e}"));
+                Ok(claude::Outcome {
+                    limit: None,
+                    signed_out: false,
+                    status: Status::Failed,
+                    result: None,
+                    exit_code: None,
+                    stderr_tail: e.to_string(),
+                    subagents: vec![],
+                })
+            }
+            r => r,
+        }
+    }
+
+    /// Espera `work`, ou devolve erro assim que o review for cancelado (o git não conhece o `ctl`).
+    async fn or_cancel<T>(&self, work: impl Future<Output = T>) -> AppResult<T> {
+        tokio::select! {
+            r = work => Ok(r),
+            _ = cancelled(&self.ctl) => Err(AppError::Invalid("cancelado".into())),
+        }
+    }
+}
+
+/// Quanto um review espera o limite de uso liberar (a janela é de 5 h).
+const LIMIT_PATIENCE: Duration = Duration::from_secs(8 * 3600);
+/// Começo dos erros que não são do PR: a varredura não os conta como tentativa.
+pub(crate) const LIMIT_HELD: &str = "o limite de uso do Claude continuou";
+pub(crate) const SIGNED_OUT: &str = "o Claude Code está sem login";
+
+/// Custo de uma chamada encerrada sem o evento final: a parte do `--max-budget-usd` proporcional ao
+/// tempo. Costuma passar do real, e é essa a ideia: o teto do dia não pode contar zero.
+fn estimated_cost(opts: &[String], took: Duration, timeout: Duration) -> f64 {
+    let cap = opts.iter().position(|o| o == "--max-budget-usd").and_then(|i| opts.get(i + 1)?.parse::<f64>().ok()).unwrap_or(1.0);
+    cap * (took.as_secs_f64() / timeout.as_secs_f64().max(1.0)).min(1.0)
+}
+
+async fn cancelled(ctl: &RunCtl) {
+    while !ctl.is_cancelled() {
+        tokio::time::sleep(QUEUE_POLL).await;
+    }
+}
+
+/// Transforma o panic de `work` em erro: um review que quebra não leva o servidor junto.
+async fn no_panic<T>(work: impl Future<Output = AppResult<T>>) -> AppResult<T> {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    let mut work = std::pin::pin!(work);
+    std::future::poll_fn(|cx| {
+        catch_unwind(AssertUnwindSafe(|| work.as_mut().poll(cx))).unwrap_or_else(|p| {
+            let why = p.downcast_ref::<String>().cloned().or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string()));
+            std::task::Poll::Ready(Err(AppError::Invalid(format!("erro interno do app: {}", why.unwrap_or_default()))))
+        })
+    })
+    .await
 }
 
 /// Valida e registra a execução; o trabalho continua em segundo plano. Devolve o id.
@@ -507,6 +598,7 @@ pub async fn start_branch_run(host: Host, slug: String, branch: String) -> AppRe
         dest_branch: base,
         source_sha: tip,
         dest_sha: String::new(),
+        fork: false,
         local: true,
     };
     launch(host, None, pr, &root)
@@ -516,10 +608,17 @@ pub async fn start_branch_run(host: Host, slug: String, branch: String) -> AppRe
 /// falha ou cancelada.
 pub type Running = tauri::async_runtime::JoinHandle<()>;
 
-fn launch(host: Host, pr_id: Option<i64>, pr: PrForReview, root: &Path) -> AppResult<(String, Running)> {
-    let state = host.state();
-    if git::is_protected(&pr.source_branch) {
+/// Por que este PR ou branch não pode ser revisado aqui, ou a pasta do clone.
+fn reviewable(pr: &PrForReview, root: &Path) -> AppResult<PathBuf> {
+    // a `main` de um fork não é a branch protegida daqui
+    if !pr.fork && git::is_protected(&pr.source_branch) {
         return Err(AppError::Invalid(format!("recusado: a branch de origem {} é protegida", pr.source_branch)));
+    }
+    if pr.fork && pr.repo.as_ref().is_some_and(|r| !r.kind.fetches_forks()) {
+        return Err(AppError::Invalid(format!(
+            "o PR {} vem de um fork, e o clone só tem as branches do repositório de destino; review de fork não funciona no Bitbucket",
+            pr.repo.as_ref().map_or_else(String::new, |r| r.label(pr.bb_id))
+        )));
     }
     let repo = match &pr.repo { Some(rr) => rr.clone_dir(root)?, None => root.join(&pr.slug) };
     if !repo.join(".git").exists() {
@@ -529,10 +628,26 @@ fn launch(host: Host, pr_id: Option<i64>, pr: PrForReview, root: &Path) -> AppRe
             repo.display()
         )));
     }
+    Ok(repo)
+}
+
+/// O motivo para um PR nem começar (branch protegida, fork do Bitbucket, sem clone), ou `None`.
+pub(crate) fn refusal(conn: &Connection, pr_id: i64) -> AppResult<Option<String>> {
+    Ok(reviewable(&load_pr(conn, pr_id)?, &repos_root(conn)?).err().map(|e| e.to_string()))
+}
+
+fn launch(host: Host, pr_id: Option<i64>, pr: PrForReview, root: &Path) -> AppResult<(String, Running)> {
+    let state = host.state();
+    let repo = reviewable(&pr, root)?;
 
     let run_id = new_run_id();
     let run_dir = state.db_path.parent().unwrap().join("runs").join(&run_id);
     std::fs::create_dir_all(&run_dir)?;
+    if host.is_cli() {
+        // o app, ao abrir, não marca como interrompida a execução de um processo vivo. Antes do
+        // INSERT: com o disco cheio, o erro sai aqui e não deixa uma execução sem ninguém cuidando
+        std::fs::write(run_dir.join(CLI_PID_FILE), std::process::id().to_string())?;
+    }
     let key = {
         let conn = state.db.lock().map_err(|_| AppError::Invalid("banco indisponível".into()))?;
         configured_jira_key(&conn, &pr.source_branch, &pr.title)?
@@ -544,6 +659,19 @@ fn launch(host: Host, pr_id: Option<i64>, pr: PrForReview, root: &Path) -> AppRe
         } else {
             (None, None, None)
         };
+        // de novo, na mesma trava do INSERT: um clique e um webhook juntos não pagam dois reviews
+        let running: Option<String> = conn
+            .query_row(
+                "SELECT id FROM review_runs WHERE status = 'running'
+                   AND (pr_id = ?1 OR (?1 IS NULL AND pr_id IS NULL AND repo_slug = ?2 AND branch = ?3))",
+                params![pr_id, slug, branch],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(id) = running {
+            let _ = std::fs::remove_dir_all(&run_dir);
+            return Err(AppError::Invalid(format!("já existe um review em andamento ({id})")));
+        }
         conn.execute(
             "INSERT INTO review_runs (id, pr_id, repo_slug, branch, base_branch, source_sha, dest_sha, card_key, status, stage, run_dir)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'running', 'preparando', ?9)",
@@ -555,8 +683,6 @@ fn launch(host: Host, pr_id: Option<i64>, pr: PrForReview, root: &Path) -> AppRe
     if let Host::Cli(cli) = &host {
         let label = match &pr.repo { Some(rr) => rr.label(pr.bb_id), None => format!("{}:{}", pr.slug, pr.source_branch) };
         cli.labels.lock().unwrap().insert(run_id.clone(), label);
-        // o app, ao abrir, não marca como interrompida a execução de um processo vivo
-        std::fs::write(run_dir.join(CLI_PID_FILE), std::process::id().to_string())?;
     }
 
     // branch local: pr_id 0 nos eventos (a lista de branches recarrega por run_id)
@@ -573,12 +699,15 @@ fn launch(host: Host, pr_id: Option<i64>, pr: PrForReview, root: &Path) -> AppRe
         let result = if ctx.ctl.is_cancelled() {
             Err(AppError::Invalid("cancelado".into()))
         } else {
-            pipeline(&ctx, &pr, &repo, &wt, key).await
+            no_panic(pipeline(&ctx, &pr, &repo, &wt, key)).await
         };
         drop(permit);
+        ctx.state().db.clear_poison(); // um panic com o banco aberto não o inutiliza
+        ctx.state().reviews.clear_poison();
         // limpeza do worktree sempre (o repo do usuário fica como estava)
         if wt.exists() {
             let _ = git::raw(&repo, &["worktree", "remove", "--force", &wt.display().to_string()]).await;
+            let _ = tokio::fs::remove_dir_all(&wt).await; // o git recusou ou parou no meio
         }
         let _ = git::raw(&repo, &["worktree", "prune"]).await;
         related::remove(&ctx.run_dir.join(RELATED_DIR)).await;
@@ -592,7 +721,7 @@ fn launch(host: Host, pr_id: Option<i64>, pr: PrForReview, root: &Path) -> AppRe
             ctx.log(&format!("== {status}: {e}"));
         }
         let stage = if status == "completed" { "concluído" } else { status };
-        let _ = ctx.with_db(|c| {
+        let finish = || ctx.with_db(|c| {
             usage::steps_close(c, &ctx.run_id)?;
             Ok(c.execute(
                 "UPDATE review_runs SET status = ?1, stage = ?2, error = ?3,
@@ -602,6 +731,14 @@ fn launch(host: Host, pr_id: Option<i64>, pr: PrForReview, root: &Path) -> AppRe
                 params![status, stage, error, ctx.run_id],
             )?)
         });
+        // sem esta gravação a execução ficaria "em andamento" até o app reabrir
+        for wait in [1, 5, 30, 0] {
+            match finish() {
+                Ok(_) => break,
+                Err(e) => eprintln!("[{}] não consegui gravar o fim do review: {e}", ctx.run_id),
+            }
+            tokio::time::sleep(Duration::from_secs(wait)).await;
+        }
         ctx.host.emit_update(&Update { run_id: &ctx.run_id, pr_id: ctx.pr_id, status, stage });
         ctx.state().reviews.lock().unwrap().remove(&ctx.run_id);
         let _ = std::fs::remove_file(ctx.run_dir.join(CLI_PID_FILE));
@@ -615,14 +752,9 @@ const QUEUE_POLL: Duration = Duration::from_millis(500);
 /// Espera uma vaga do teto, ou o cancelamento (`None`, sem tomar vaga). Semáforo fechado também
 /// devolve `None` e o review segue sem vaga, como antes.
 async fn acquire_or_cancel(slots: &Arc<tokio::sync::Semaphore>, ctl: &RunCtl) -> Option<tokio::sync::OwnedSemaphorePermit> {
-    let cancelled = async {
-        while !ctl.is_cancelled() {
-            tokio::time::sleep(QUEUE_POLL).await;
-        }
-    };
     tokio::select! {
         p = slots.clone().acquire_owned() => p.ok(),
-        _ = cancelled => None,
+        _ = cancelled(ctl) => None,
     }
 }
 
@@ -830,7 +962,9 @@ pub(crate) fn no_bare_repo() -> impl Iterator<Item = (String, String)> {
 }
 
 /// Ferramentas de leitura que o `guard-paths.py` confere.
-const PATH_GUARD_MATCHER: &str = "Read|Grep|Glob|LS|NotebookRead";
+const PATH_GUARD_MATCHER: &str = "Read|Grep|Glob|LS|NotebookRead|mcp__atlassian__getJiraIssue";
+/// Único card que o chat aberto a comentários pode ler (`guard-paths.py`).
+pub(crate) const JIRA_KEY_ENV: &str = "CRIVO_JIRA_KEY";
 /// Raízes que o `guard-paths.py` deixa ler (lista JSON).
 pub(crate) const PATH_ROOTS_ENV: &str = "CRIVO_PATH_ROOTS";
 /// Pastas sempre negadas pelo `guard-paths.py`, além das fixas do HOME (lista JSON).
@@ -868,8 +1002,8 @@ async fn pipeline(ctx: &Ctx, pr: &PrForReview, repo: &Path, wt: &Path, key: Opti
     // Sempre a ponta atual das branches, não o commit da última atualização da lista:
     // o PR pode ter recebido commits depois dela (PROJ-1503, 2026-11-18).
     let (src, base) = match &pr.repo {
-        None => local_tips(ctx, repo, pr).await?,
-        Some(rr) => rr.fetch_tips(repo, pr.bb_id, &pr.source_branch, &pr.dest_branch).await?,
+        None => ctx.or_cancel(local_tips(ctx, repo, pr)).await??,
+        Some(rr) => ctx.or_cancel(rr.fetch_tips(repo, pr.bb_id, &pr.source_branch, &pr.dest_branch)).await??,
     };
     if !pr.local && !src.starts_with(&pr.source_sha) {
         ctx.log(&format!(
@@ -958,7 +1092,7 @@ async fn pipeline(ctx: &Ctx, pr: &PrForReview, repo: &Path, wt: &Path, key: Opti
     }
     // ---- repositórios relacionados (o outro lado front ↔ back e outros clones com a branch da
     // task), só leitura, para o Sonnet e o Opus conferirem o contrato ----
-    let others = related_repos(ctx, pr, repo, key.as_deref()).await;
+    let others = ctx.or_cancel(related_repos(ctx, pr, repo, key.as_deref())).await?;
     let other_text = (!others.is_empty()).then(|| related::review_text(&others, &pr.source_branch));
     if let Some(text) = &other_text {
         let repos: Vec<Value> = others
@@ -1023,8 +1157,6 @@ async fn pipeline(ctx: &Ctx, pr: &PrForReview, repo: &Path, wt: &Path, key: Opti
         timeout: REVIEW_TIMEOUT,
     };
     let out = ctx.run_claude(spec, "Sonnet revisando (skill /review-branch + branch-reviewer)", |l| ctx.log(&l)).await?;
-    let mut cost = out.result.as_ref().and_then(|r| r.get("total_cost_usd")).and_then(Value::as_f64).unwrap_or(0.0);
-    save_cost(ctx, cost)?;
     match out.status {
         Status::Completed => {}
         Status::Cancelled => return Err(AppError::Invalid("cancelado".into())),
@@ -1063,11 +1195,9 @@ async fn pipeline(ctx: &Ctx, pr: &PrForReview, repo: &Path, wt: &Path, key: Opti
     }
 
     // ---- melhorias técnicas (Haiku), depois dos bugs para não repetir o que o Sonnet achou ----
-    let changed = git::run(wt, &["diff", "--name-only", &format!("{base}...{src}")]).await.unwrap_or_default();
+    let changed = changed_files(wt, &base, &src).await.unwrap_or_default().join("\n");
     let conventions = write_conventions(ctx, wt, &changed)?;
-    let (improvements, quality_cost) = improvements(ctx, wt, &src, &base, project, &changed, &conventions, &findings).await?;
-    cost += quality_cost;
-    save_cost(ctx, cost)?;
+    let improvements = improvements(ctx, wt, &src, &base, project, &changed, &conventions, &findings).await?;
     findings.extend(improvements);
 
     // ---- validação determinística ----
@@ -1088,8 +1218,7 @@ async fn pipeline(ctx: &Ctx, pr: &PrForReview, repo: &Path, wt: &Path, key: Opti
 
     // ---- juiz das melhorias (Sonnet): nota de 0 a 10, como a autorreflexão do Qodo ----
     if findings.iter().any(|f| f["kind"] == "melhoria" && f["validation"] == "ok") {
-        cost += judge_improvements(ctx, wt, &src, &base, &conventions, &mut findings).await?;
-        save_cost(ctx, cost)?;
+        judge_improvements(ctx, wt, &src, &base, &conventions, &mut findings).await?;
     }
     // se o gerador falhou, o status já é 'failed' e fica
     ctx.with_db(|c| {
@@ -1106,16 +1235,14 @@ async fn pipeline(ctx: &Ctx, pr: &PrForReview, repo: &Path, wt: &Path, key: Opti
         ctx.with_db(|c| Ok(c.execute("UPDATE review_runs SET audit_status = 'not_needed' WHERE id = ?1", [&ctx.run_id])?))?;
     } else {
         let dirs: Vec<&Path> = others.iter().map(|o| o.dir.as_path()).collect();
-        cost += audit(ctx, wt, &src, &base, &card_path, key.as_deref(), &to_audit, &dirs, other_text.as_deref()).await?;
-        save_cost(ctx, cost)?;
+        audit(ctx, wt, &src, &base, &card_path, key.as_deref(), &to_audit, &dirs, other_text.as_deref()).await?;
     }
 
     // ---- critérios do card (Sonnet): tabela critério → evidência; não cria achado ----
     match key.as_deref() {
         Some(k) => {
             let dirs: Vec<&Path> = others.iter().map(|o| o.dir.as_path()).collect();
-            cost += card_check::run(ctx, wt, &src, &base, &card_path, k, &findings, &dirs, other_text.as_deref()).await?;
-            save_cost(ctx, cost)?;
+            card_check::run(ctx, wt, &src, &base, &card_path, k, &findings, &dirs, other_text.as_deref()).await?;
         }
         None => ctx.log("critérios do card: sem chave de card, a conferência não roda"),
     }
@@ -1124,14 +1251,12 @@ async fn pipeline(ctx: &Ctx, pr: &PrForReview, repo: &Path, wt: &Path, key: Opti
     if key.is_some() || !pr.local {
         let dirs: Vec<&Path> = others.iter().map(|o| o.dir.as_path()).collect();
         let text = other_text.as_deref();
-        cost += delivery::run(ctx, wt, &src, &base, &card_path, key.as_deref(), &findings, &dirs, text).await?;
-        save_cost(ctx, cost)?;
+        delivery::run(ctx, wt, &src, &base, &card_path, key.as_deref(), &findings, &dirs, text).await?;
     }
 
     // ---- pedido de mudanças (Sonnet `rc-validator`), só onde o Crivo escreve (GitHub) ----
     if !pr.local && pr.repo.as_ref().is_some_and(|r| r.kind.can_request_changes()) {
-        cost += request_changes(ctx, wt, &src, &base, &card_path, &conventions).await?;
-        save_cost(ctx, cost)?;
+        request_changes(ctx, wt, &src, &base, &card_path, &conventions).await?;
     }
     Ok(())
 }
@@ -1234,8 +1359,7 @@ fn write_conventions(ctx: &Ctx, wt: &Path, changed: &str) -> AppResult<String> {
 
 /// Haiku (`complexity-reviewer`): complexidade desnecessária, desempenho (consulta ou trabalho
 /// repetido dentro de laço) e teste quebrado ou instável no código alterado pelo PR.
-/// Devolve as melhorias já no formato de achado (`kind = "melhoria"`, sem severidade) e o
-/// custo. Se falhar, o review continua só com os bugs (como na auditoria).
+/// Devolve as melhorias já no formato de achado (`kind = "melhoria"`, sem severidade). Se falhar, o review continua só com os bugs (como na auditoria).
 #[allow(clippy::too_many_arguments)]
 async fn improvements(
     ctx: &Ctx,
@@ -1246,7 +1370,7 @@ async fn improvements(
     changed: &str,
     conventions: &str,
     bugs: &[Value],
-) -> AppResult<(Vec<Value>, f64)> {
+) -> AppResult<Vec<Value>> {
     ctx.check_cancel()?;
     let label = "Haiku procurando complexidade, desempenho e testes quebrados";
     ctx.stage(label);
@@ -1278,22 +1402,21 @@ async fn improvements(
         env_extra: vec![cache_5m()],
         timeout: QUALITY_TIMEOUT,
     };
-    let out = ctx.run_claude(spec, label, |l| ctx.log(&l)).await?;
-    let cost = out.result.as_ref().and_then(|r| r.get("total_cost_usd")).and_then(Value::as_f64).unwrap_or(0.0);
+    let out = ctx.run_optional(spec, label, |l| ctx.log(&l)).await?;
     let items = out.result.as_ref().and_then(|r| r.pointer("/structured_output/improvements")).and_then(Value::as_array).cloned();
     let status = match (out.status, items) {
         (Status::Completed, Some(items)) => {
             let found = dedup_improvements(items.iter().map(|i| improvement_as_finding(i, project)).collect());
             ctx.log(&format!("melhorias técnicas propostas: {} ({} sem repetição)", items.len(), found.len()));
             // quality_status fica 'running' até o juiz terminar
-            return Ok((found, cost));
+            return Ok(found);
         }
         (Status::Cancelled, _) => return Err(AppError::Invalid("cancelado".into())),
         (status, _) => status,
     };
     ctx.with_db(|c| Ok(c.execute("UPDATE review_runs SET quality_status = 'failed' WHERE id = ?1", [&ctx.run_id])?))?;
     ctx.log(&format!("análise de complexidade falhou ({status:?}); o review segue só com os bugs"));
-    Ok((vec![], cost))
+    Ok(vec![])
 }
 
 /// Melhoria do `complexity-reviewer` → achado (`kind = "melhoria"`), com o texto para colar no PR.
@@ -1371,7 +1494,8 @@ fn normalize_block(text: &str) -> Vec<String> {
     let indent = lines
         .iter()
         .filter(|l| !l.is_empty())
-        .map(|l| l.len() - l.trim_start().len())
+        // só espaço e tab: outro espaço Unicode ocupa mais de um byte e o corte abaixo cairia no meio dele
+        .map(|l| l.bytes().take_while(|b| matches!(b, b' ' | b'\t')).count())
         .min()
         .unwrap_or(0);
     lines.iter().map(|l| if l.len() >= indent { l[indent..].to_owned() } else { String::new() }).collect()
@@ -1389,8 +1513,8 @@ fn importance(score: u64) -> &'static str {
 
 /// Sonnet (`complexity-judge`): nota de 0 a 10 para cada melhoria válida, conferindo no código se
 /// a forma simples é correta e equivalente. Nota 0 ou `equivalent = false` descarta a melhoria.
-/// Se o juiz falhar, as melhorias ficam sem nota (não somem). Devolve o custo.
-async fn judge_improvements(ctx: &Ctx, wt: &Path, src: &str, base: &str, conventions: &str, findings: &mut [Value]) -> AppResult<f64> {
+/// Se o juiz falhar, as melhorias ficam sem nota (não somem).
+async fn judge_improvements(ctx: &Ctx, wt: &Path, src: &str, base: &str, conventions: &str, findings: &mut [Value]) -> AppResult<()> {
     ctx.check_cancel()?;
     let label = "Sonnet dando nota às melhorias";
     ctx.stage(label);
@@ -1431,8 +1555,7 @@ async fn judge_improvements(ctx: &Ctx, wt: &Path, src: &str, base: &str, convent
         env_extra: vec![cache_5m()],
         timeout: QUALITY_TIMEOUT,
     };
-    let out = ctx.run_claude(spec, label, |l| ctx.log(&l)).await?;
-    let cost = out.result.as_ref().and_then(|r| r.get("total_cost_usd")).and_then(Value::as_f64).unwrap_or(0.0);
+    let out = ctx.run_optional(spec, label, |l| ctx.log(&l)).await?;
     let judgments = out.result.as_ref().and_then(|r| r.pointer("/structured_output/judgments")).and_then(Value::as_array).cloned();
     match (out.status, judgments) {
         (Status::Completed, Some(judgments)) => {
@@ -1447,7 +1570,7 @@ async fn judge_improvements(ctx: &Ctx, wt: &Path, src: &str, base: &str, convent
             ctx.log(&format!("juiz das melhorias falhou ({status:?}); as melhorias ficam sem nota"));
         }
     }
-    Ok(cost)
+    Ok(())
 }
 
 /// Aplica as notas do juiz. Nota 0, `equivalent = false` ou melhoria sem nota viram descartadas.
@@ -1485,7 +1608,7 @@ fn findings_to_audit(findings: &[Value]) -> Vec<&Value> {
     findings.iter().filter(|f| f["validation"] == "ok" && f["kind"] != "melhoria").collect()
 }
 
-/// Opus (`review-auditor`) sobre todos os bugs válidos (ver `findings_to_audit`). Devolve o custo.
+/// Opus (`review-auditor`) sobre todos os bugs válidos (ver `findings_to_audit`).
 async fn audit(
     ctx: &Ctx,
     wt: &Path,
@@ -1496,7 +1619,7 @@ async fn audit(
     to_audit: &[&Value],
     other_dirs: &[&Path],
     other_text: Option<&str>,
-) -> AppResult<f64> {
+) -> AppResult<()> {
     ctx.check_cancel()?;
     ctx.stage(&format!("Opus auditando {} achado(s)", to_audit.len()));
     ctx.with_db(|c| Ok(c.execute("UPDATE review_runs SET audit_status = 'running' WHERE id = ?1", [&ctx.run_id])?))?;
@@ -1543,8 +1666,7 @@ async fn audit(
         env_extra: vec![cache_5m()],
         timeout: AUDIT_TIMEOUT,
     };
-    let out = ctx.run_claude(spec, &format!("Opus auditando {} achado(s)", to_audit.len()), |l| ctx.log(&l)).await?;
-    let cost = out.result.as_ref().and_then(|r| r.get("total_cost_usd")).and_then(Value::as_f64).unwrap_or(0.0);
+    let out = ctx.run_optional(spec, &format!("Opus auditando {} achado(s)", to_audit.len()), |l| ctx.log(&l)).await?;
     let audits = out.result.as_ref().and_then(|r| r.pointer("/structured_output/audits")).and_then(Value::as_array).cloned();
     match (out.status, audits) {
         (Status::Completed, Some(audits)) => {
@@ -1574,7 +1696,7 @@ async fn audit(
             ctx.log(&format!("auditoria do Opus falhou ({status:?}); os achados do Sonnet ficam sem auditoria"));
         }
     }
-    Ok(cost)
+    Ok(())
 }
 
 /// Nota mínima do juiz para uma melhoria entrar como candidata ao RC (importância alta).
@@ -1651,14 +1773,14 @@ fn rc_decisions(candidates: &[i64], items: &[Value]) -> Vec<RcDecision> {
 
 /// Sonnet (`rc-validator`): valida os candidatos e monta o pedido de mudanças, que o revisor envia
 /// com um clique. Se falhar, o review continua valendo e a publicação manual segue disponível.
-/// Devolve o custo.
-async fn request_changes(ctx: &Ctx, wt: &Path, src: &str, base: &str, card_path: &Path, conventions: &str) -> AppResult<f64> {
+///
+async fn request_changes(ctx: &Ctx, wt: &Path, src: &str, base: &str, card_path: &Path, conventions: &str) -> AppResult<()> {
     ctx.check_cancel()?;
     let candidates = ctx.with_db(|c| rc_candidates(c, &ctx.run_id))?;
     if candidates.is_empty() {
         ctx.with_db(|c| Ok(c.execute("UPDATE review_runs SET rc_status = 'not_needed' WHERE id = ?1", [&ctx.run_id])?))?;
         ctx.log("pedido de mudanças: nenhum achado candidato");
-        return Ok(0.0);
+        return Ok(());
     }
     let label = format!("Sonnet validando o pedido de mudanças ({} achado(s))", candidates.len());
     ctx.stage(&label);
@@ -1692,8 +1814,7 @@ async fn request_changes(ctx: &Ctx, wt: &Path, src: &str, base: &str, card_path:
         env_extra: vec![cache_5m()],
         timeout: QUALITY_TIMEOUT,
     };
-    let out = ctx.run_claude(spec, &label, |l| ctx.log(&l)).await?;
-    let cost = out.result.as_ref().and_then(|r| r.get("total_cost_usd")).and_then(Value::as_f64).unwrap_or(0.0);
+    let out = ctx.run_optional(spec, &label, |l| ctx.log(&l)).await?;
     let so = out.result.as_ref().and_then(|r| r.get("structured_output"));
     let items = so.and_then(|s| s.get("items")).and_then(Value::as_array).cloned();
     match (out.status, items) {
@@ -1726,18 +1847,18 @@ async fn request_changes(ctx: &Ctx, wt: &Path, src: &str, base: &str, card_path:
             ctx.log(&format!("o pedido de mudanças falhou ({status:?}); publique pela seleção manual"));
         }
     }
-    Ok(cost)
+    Ok(())
 }
 
-fn save_cost(ctx: &Ctx, cost: f64) -> AppResult<()> {
-    ctx.with_db(|c| Ok(c.execute("UPDATE review_runs SET cost_usd = ?1 WHERE id = ?2", params![cost, ctx.run_id])?))?;
-    Ok(())
+/// Arquivos alterados pelo PR. Com `-z`, nome com acento vem como é, sem as aspas do git.
+async fn changed_files(wt: &Path, base: &str, src: &str) -> AppResult<Vec<String>> {
+    let out = git::run(wt, &["diff", "--name-only", "-z", &format!("{base}...{src}")]).await?;
+    Ok(out.split('\0').filter(|f| !f.is_empty()).map(str::to_owned).collect())
 }
 
 /// Cada achado precisa apontar `arquivo:linha` existente no commit do PR; marca se está no diff.
 async fn validate_findings(wt: &Path, base: &str, src: &str, findings: &mut [Value]) -> AppResult<()> {
-    let changed = git::run(wt, &["diff", "--name-only", &format!("{base}...{src}")]).await?;
-    let changed: Vec<&str> = changed.lines().collect();
+    let changed = changed_files(wt, base, src).await?;
     for (i, f) in findings.iter_mut().enumerate() {
         f["id"] = json!(format!("F{}", i + 1));
         let file = f["file"].as_str().unwrap_or("").trim_start_matches("./").to_owned();
@@ -1757,7 +1878,9 @@ async fn validate_findings(wt: &Path, base: &str, src: &str, findings: &mut [Val
             f["reject_reason"] = json!(reason);
         } else {
             f["validation"] = json!("ok");
-            f["in_diff"] = json!(changed.contains(&file.as_str()));
+            // comentário na linha só vale dentro de um trecho do diff; o GitHub recusa o resto
+            let hunks = if changed.contains(&file) { hunks(wt, base, src, &file, 3).await? } else { vec![] };
+            f["in_diff"] = json!(hunks.iter().any(|&(a, b)| (a..=b).contains(&line)));
         }
     }
     Ok(())
@@ -1826,7 +1949,7 @@ fn locate_quoted(file_text: &str, text: &str) -> Option<u64> {
 }
 
 async fn new_hunks_if_improvement(wt: &Path, base: &str, src: &str, file: &str, f: &Value) -> AppResult<Vec<(u64, u64)>> {
-    if f["kind"] == "melhoria" { new_hunks(wt, base, src, file).await } else { Ok(vec![]) }
+    if f["kind"] == "melhoria" { hunks(wt, base, src, file, 0).await } else { Ok(vec![]) }
 }
 
 /// Por que uma melhoria não vale (`None` se vale, ou se não é melhoria): ela só trata do código
@@ -1836,7 +1959,7 @@ fn improvement_problem(f: &Value, line: u64, file_bytes: &[u8], hunks: &[(u64, u
         return None;
     }
     let end_line = f["end_line"].as_u64().unwrap_or(line);
-    if !(line..=end_line).any(|l| line_in_hunks(l, hunks)) {
+    if !range_in_hunks(line, end_line, hunks) {
         return Some("linha fora do trecho alterado pelo PR");
     }
     let existing = f["existing_code"].as_str().unwrap_or("");
@@ -1846,9 +1969,10 @@ fn improvement_problem(f: &Value, line: u64, file_bytes: &[u8], hunks: &[(u64, u
     None
 }
 
-/// Trechos `(início, fim)` do arquivo no `src` que o PR adicionou ou alterou (`git diff -U0`).
-async fn new_hunks(wt: &Path, base: &str, src: &str, file: &str) -> AppResult<Vec<(u64, u64)>> {
-    let diff = git::run(wt, &["diff", "-U0", &format!("{base}...{src}"), "--", file]).await?;
+/// Trechos `(início, fim)` do arquivo no `src` que o PR adicionou ou alterou, com `context` linhas em volta.
+async fn hunks(wt: &Path, base: &str, src: &str, file: &str, context: u8) -> AppResult<Vec<(u64, u64)>> {
+    let file = format!(":(literal){file}");
+    let diff = git::run(wt, &["diff", &format!("-U{context}"), &format!("{base}...{src}"), "--", &file]).await?;
     Ok(parse_new_hunks(&diff))
 }
 
@@ -1866,8 +1990,9 @@ fn parse_new_hunks(diff: &str) -> Vec<(u64, u64)> {
         .collect()
 }
 
-fn line_in_hunks(line: u64, hunks: &[(u64, u64)]) -> bool {
-    hunks.iter().any(|&(a, b)| line + HUNK_SLACK >= a && line <= b + HUNK_SLACK)
+/// `line..=end_line` toca algum trecho? `end_line` vem do modelo e pode ser qualquer número.
+fn range_in_hunks(line: u64, end_line: u64, hunks: &[(u64, u64)]) -> bool {
+    hunks.iter().any(|&(a, b)| end_line.saturating_add(HUNK_SLACK) >= a && line <= b.saturating_add(HUNK_SLACK))
 }
 
 fn insert_findings(conn: &Connection, run_id: &str, findings: &[Value]) -> AppResult<()> {
@@ -2086,11 +2211,12 @@ mod tests {
         let diff = "diff --git a/x b/x\n@@ -15,0 +16 @@ class X\n+\n@@ -18,2 +20,7 @@ fn\n+a\n@@ -40,3 +47,0 @@\n";
         let h = parse_new_hunks(diff);
         assert_eq!(h, vec![(16, 16), (20, 26), (47, 47)]);
-        assert!(line_in_hunks(20, &h));
-        assert!(line_in_hunks(17, &h), "início do bloco logo antes do trecho");
-        assert!(line_in_hunks(29, &h));
-        assert!(!line_in_hunks(35, &h));
-        assert!(!line_in_hunks(1, &[]));
+        assert!(range_in_hunks(20, 20, &h));
+        assert!(range_in_hunks(17, 17, &h), "início do bloco logo antes do trecho");
+        assert!(range_in_hunks(29, 29, &h));
+        assert!(!range_in_hunks(35, 35, &h));
+        assert!(!range_in_hunks(1, 1, &[]));
+        assert!(range_in_hunks(1, u64::MAX, &h), "fim absurdo não trava nem estoura");
     }
 
     #[test]
@@ -2111,6 +2237,24 @@ mod tests {
             f(5, "medium", "bug", "ok"),
         ];
         assert_eq!(seqs(findings_to_audit(&all)), vec![1, 2, 5]);
+    }
+
+    #[test]
+    fn custo_estimado_quando_nao_ha_resultado() {
+        let opts = ["--max-budget-usd".to_owned(), "4".to_owned()];
+        let est = |took| estimated_cost(&opts, Duration::from_secs(took), Duration::from_secs(100));
+        assert_eq!((est(50), est(500)), (2.0, 4.0), "nunca passa do teto da etapa");
+    }
+
+    #[tokio::test]
+    async fn panic_vira_erro_do_review() {
+        let e = no_panic(async { if true { panic!("quebrou") } else { Ok(()) } }).await.unwrap_err();
+        assert!(e.to_string().contains("quebrou"), "{e}");
+    }
+
+    #[test]
+    fn espaco_unicode_na_indentacao_nao_quebra() {
+        assert_eq!(normalize_block("  a\n\u{a0}\u{a0}b"), ["  a", "\u{a0}\u{a0}b"]);
     }
 
     #[test]
@@ -2388,6 +2532,7 @@ mod tests {
             dest_branch: "dev".into(),
             source_sha: "abc".into(),
             dest_sha: String::new(),
+            fork: false,
             local: true,
         };
         let (run_id, task) = launch(host.clone(), None, pr, &dir).unwrap();
@@ -2418,7 +2563,7 @@ mod tests {
         let g: Value = serde_json::from_str(&guard_settings_with(true, &Value::Null)).unwrap();
         let pre = g["hooks"]["PreToolUse"].as_array().unwrap();
         assert_eq!(pre.len(), 3);
-        assert_eq!(pre[2]["matcher"], "Read|Grep|Glob|LS|NotebookRead");
+        assert_eq!(pre[2]["matcher"], PATH_GUARD_MATCHER);
         for (hook, file) in [(&pre[1], "guard-bash.py"), (&pre[2], "guard-paths.py")] {
             assert!(hook["hooks"][0]["command"].as_str().unwrap().ends_with(&format!("{file}'")), "{hook}");
             assert!(assets().join("hooks").join(file).is_file(), "o hook vai no pacote");
@@ -2494,6 +2639,6 @@ mod tests {
     fn git_com_pasta_so_para_quem_tem_o_guard_bash() {
         assert!(guarded_tools(true).contains("Agent") && !guarded_tools(false).contains("Agent"));
         assert!(guarded_tools(false).contains("Bash(git -C *)"));
-        assert!(!READ_ONLY_TOOLS.contains("git -C"), "a conversa do painel não passa pelo guard-bash");
+        assert!(!READ_ONLY_TOOLS.contains("git -C"), "só com o guard-bash");
     }
 }

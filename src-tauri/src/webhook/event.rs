@@ -96,20 +96,24 @@ pub fn parse(kind: Kind, event_key: &str, body: &[u8]) -> Result<Option<Event>, 
     let (owner, slug) = full_name.split_once('/').ok_or("repository.full_name sem dono")?;
     let repo = RepoRef::new(kind.as_str(), owner, slug).map_err(|e| e.to_string())?;
     match kind {
-        Kind::Bitbucket => bitbucket(event_key, &v, repo).map(Some),
+        Kind::Bitbucket => bitbucket(event_key, &v, repo),
         Kind::Github => github(event_key, &v, repo),
     }
 }
 
-fn bitbucket(event_key: &str, v: &Value, repo: RepoRef) -> Result<Event, String> {
+fn bitbucket(event_key: &str, v: &Value, repo: RepoRef) -> Result<Option<Event>, String> {
     let pr = need_int(v, "/pullrequest/id")?;
     if let "pullrequest:fulfilled" | "pullrequest:rejected" = event_key {
         let state = if event_key == "pullrequest:fulfilled" { PrState::Merged } else { PrState::Declined };
-        return Ok(Event::PrClosed(ClosedEvent { repo, pr, state }));
+        return Ok(Some(Event::PrClosed(ClosedEvent { repo, pr, state })));
     }
     if event_key == "pullrequest:comment_created" {
+        // app e bot da equipe não são `user`: dois bots responderiam um ao outro sem fim
+        if str_at(v, "/comment/user/type").is_some_and(|t| t != "user") {
+            return Ok(None);
+        }
         let ids = [Some(need_str(v, "/comment/user/uuid")?), str_at(v, "/comment/user/account_id").map(str::to_owned)];
-        return Ok(Event::Comment(CommentEvent {
+        return Ok(Some(Event::Comment(CommentEvent {
             at: CommentRef {
                 repo,
                 pr,
@@ -120,9 +124,9 @@ fn bitbucket(event_key: &str, v: &Value, repo: RepoRef) -> Result<Event, String>
             },
             author_ids: ids.into_iter().flatten().collect(),
             text: str_at(v, "/comment/content/raw").unwrap_or("").to_owned(),
-        }));
+        })));
     }
-    Ok(Event::PrChanged(PrEvent {
+    Ok(Some(Event::PrChanged(PrEvent {
         repo,
         pr,
         title: str_at(v, "/pullrequest/title").unwrap_or("").to_owned(),
@@ -131,7 +135,7 @@ fn bitbucket(event_key: &str, v: &Value, repo: RepoRef) -> Result<Event, String>
         draft: v["pullrequest"]["draft"].as_bool().unwrap_or(false),
         open: str_at(v, "/pullrequest/state") == Some("OPEN"),
         created: event_key == "pullrequest:created",
-    }))
+    })))
 }
 
 /// Quem comenta num repositório público pode ser qualquer pessoa; só quem tem vínculo com ele
@@ -260,6 +264,8 @@ mod tests {
         let c = comment(bb("pullrequest:comment_created", b.clone()));
         assert_eq!((c.at.pr, c.at.id, c.at.parent, c.text.as_str()), (12, 77, Some(5), "oi @bot"));
         assert_eq!(c.author_ids, vec!["{u-1}", "acc-9"]);
+        b["comment"]["user"]["type"] = json!("AppUser");
+        assert_eq!(bb("pullrequest:comment_created", b.clone()).unwrap(), None, "bot");
         b["comment"] = json!({"id": 78, "user": {"uuid": "{u-1}"}});
         let c = comment(bb("pullrequest:comment_created", b));
         assert_eq!((c.at.parent, c.author_ids.len()), (None, 1));

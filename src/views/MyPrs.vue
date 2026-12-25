@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref } from "vue";
+import { computed, onMounted, ref } from "vue";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { api, cardUrl, errorText, events, formatDate, type FixSummary, type Pr, type SyncResult } from "../api";
+import { useLive } from "../live";
 import FixPanel from "./FixPanel.vue";
 import SieveScene from "./SieveScene.vue";
 
@@ -11,7 +12,7 @@ const syncing = ref(false);
 const syncInfo = ref<SyncResult | null>(null);
 const error = ref("");
 const openId = ref<number | null>(null);
-const unlisten: (() => void)[] = [];
+const live = useLive();
 
 async function load() {
   try {
@@ -55,20 +56,12 @@ const fixLabel: Record<FixSummary["status"], string> = {
 const fixBadge = (f: FixSummary) =>
   f.status === "pushed" ? "completed" : f.status === "analyzing" || f.status === "committing" ? "running" : f.status;
 
-let timer: ReturnType<typeof setInterval> | undefined;
-const onFocus = () => load();
-
 onMounted(async () => {
+  live.on(events.onFixUpdate((e) => e.line === null && load()));
+  live.every(30_000, load);
+  live.focus(load);
   await load();
-  unlisten.push(await events.onFixUpdate((e) => e.line === null && load()));
-  timer = setInterval(load, 30_000);
-  window.addEventListener("focus", onFocus);
-  if (!prs.value.length) sync();
-});
-onUnmounted(() => {
-  unlisten.forEach((u) => u());
-  if (timer) clearInterval(timer);
-  window.removeEventListener("focus", onFocus);
+  if (!prs.value.length && !live.gone()) sync();
 });
 </script>
 

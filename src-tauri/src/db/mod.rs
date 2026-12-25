@@ -26,6 +26,7 @@ const MIGRATIONS: &[(&str, &str)] = &[
     ("0014_request_changes", include_str!("migrations/0014_request_changes.sql")),
     ("0015_published_import", include_str!("migrations/0015_published_import.sql")),
     ("0016_pr_origin", include_str!("migrations/0016_pr_origin.sql")),
+    ("0017_publish_state", include_str!("migrations/0017_publish_state.sql")),
 ];
 
 pub fn open(path: &Path) -> AppResult<Connection> {
@@ -84,7 +85,12 @@ pub fn migrate(conn: &mut Connection) -> AppResult<u32> {
 }
 
 fn apply_migration(conn: &mut Connection, name: &str, sql: &str, version: u32, check_fk: bool) -> AppResult<()> {
-    let tx = conn.transaction()?;
+    // trava de escrita já no começo: dois processos abrindo juntos depois de uma atualização (o app e
+    // o `--sync` do timer) não aplicam a mesma migration duas vezes
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    if schema_version(&tx)? >= version {
+        return Ok(());
+    }
     tx.execute_batch(sql).map_err(|e| AppError::Invalid(format!("migration {name} falhou: {e}")))?;
     if check_fk {
         let broken: i64 = tx.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| r.get(0))?;

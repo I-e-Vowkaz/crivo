@@ -62,7 +62,7 @@ O segredo do webhook está em `~/.config/crivo/serve.env`, criado pelo `install.
 
 ### O que ele faz sozinho
 
-- Ao subir e a cada 15 minutos, procura PRs abertos sem review no commit atual e revisa. Um review que falha é tentado até 3 vezes no mesmo commit.
+- Ao subir e a cada 15 minutos, procura PRs abertos sem review no commit atual e revisa. Um review que falha é tentado até 3 vezes por dia no mesmo commit. O que terminou e não saiu no PR (o `serve` caiu, o provedor estava fora) é publicado na próxima varredura, enquanto o commit for a ponta do PR.
 - Para no teto de gasto do dia: US$ 50 por padrão, contando reviews e respostas a comentários. Mude com `configure --daily-budget` e `--repo-daily-budget`; `0` tira o teto.
 - Não revisa sozinho rascunho nem PR de fork aberto por quem não é membro, em repositório público. Para revisar um desses, rode `-p BRANCH`.
 - Quando o PR é mesclado ou recusado, apaga os arquivos dele. Os achados e os custos continuam no banco.

@@ -72,8 +72,9 @@ def make_pull(number, src, dest):
             "base": {"ref": "main", "sha": dest, "repo": {"full_name": "acme/site"}}}
 
 
-def github_api(pulls, posts):
-    """`pulls`: os PRs que o GitHub falso conhece agora, por número."""
+def github_api(pulls, posts, gets=None, answers=None):
+    """`pulls`: os PRs que o GitHub falso conhece agora, por número. `gets` e `answers`: respostas
+    a mais de leitura e de POST, por caminho."""
     class Api(BaseHTTPRequestHandler):
         def reply(self, body):
             raw = json.dumps(body).encode()
@@ -87,10 +88,12 @@ def github_api(pulls, posts):
             pages = {"/user": {"login": "crivo-bot", "id": 1}, "/search/issues": {"items": []},
                      "/repos/acme/site/pulls": [p for p in pulls.values() if p["state"] == "open"]}
             pages |= {f"/repos/acme/site/pulls/{n}": p for n, p in pulls.items()}
-            self.reply(pages.get(path, []))
+            self.reply((pages | (gets or {})).get(path, []))
 
         def do_POST(self):
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            if self.path in (answers or {}):
+                return self.reply(answers[self.path])
             posts.append((self.path, body))
             self.reply({"id": len(posts), "html_url": "https://example.com/pr/7#c1"})
 

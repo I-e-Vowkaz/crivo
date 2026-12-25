@@ -135,6 +135,10 @@ pub async fn run(
             _ = wait_stop(stop.clone()) => break End::Stopped,
             ev = rx.recv() => {
                 let Some(ev) = ev else {
+                    // na parada pedida o servidor fecha o canal, às vezes antes de este laço ver o `stop`
+                    if stop.load(Ordering::SeqCst) {
+                        break End::Stopped;
+                    }
                     eprintln!("serve: o receptor HTTP parou sozinho; saindo com erro");
                     break End::ServerDied;
                 };
@@ -144,9 +148,15 @@ pub async fn run(
                 let (host, log, since) = (host.clone(), log.clone(), since.clone());
                 sweeps.spawn(sweep::run(host, log, cfg.clone(), sync_lock.clone(), since, found_tx.clone()));
             }
-            Some(e) = found.recv() => {
-                reviews.spawn(review_job::run(host.clone(), log.clone(), sched.clone(), e, cfg.clone(), sync_lock.clone(), true));
-            }
+            Some(f) = found.recv() => match f {
+                sweep::Found::Missing(e) => {
+                    reviews.spawn(review_job::run(host.clone(), log.clone(), sched.clone(), e, cfg.clone(), sync_lock.clone(), true));
+                }
+                sweep::Found::Unpublished(run_id, label) => {
+                    let (host, cfg) = (host.clone(), cfg.clone());
+                    reviews.spawn(async move { review_job::publish_run(&host, &cfg, &label, &run_id).await });
+                }
+            },
             Some(r) = sweeps.join_next(), if !sweeps.is_empty() => log_join("varredura", r),
             Some(r) = reviews.join_next(), if !reviews.is_empty() => log_join("rodada de review", r),
             Some(r) = comments.join_next(), if !comments.is_empty() => log_join("resposta a comentário", r),

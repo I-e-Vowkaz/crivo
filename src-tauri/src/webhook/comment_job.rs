@@ -221,7 +221,7 @@ async fn respond(
     // segredo conhecido vira ***; texto com cara de credencial não sai
     let refs: Vec<&str> = checks.secrets.iter().map(String::as_str).collect();
     let text = match review::redact_outgoing(&text, &refs) {
-        Ok(t) => t,
+        Ok(t) => review::outgoing::plain_markdown(&t),
         Err(why) => {
             return log(&label, &format!("resposta ao comentário {} não publicada: {why}", id));
         }

@@ -21,7 +21,7 @@ use crate::review::Host;
 use crate::secrets;
 
 /// Segredo curto cai por força bruta: a porta fica na internet.
-const MIN_SECRET: usize = 16;
+pub const MIN_SECRET: usize = 16;
 
 /// O que a tela edita. Fora do app, o `serve` lê a mesma porta e o mesmo endereço.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

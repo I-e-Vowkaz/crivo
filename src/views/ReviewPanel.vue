@@ -1,9 +1,9 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
+import { computed, nextTick, onMounted, ref, watch } from "vue";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { marked } from "marked";
-import DOMPurify from "dompurify";
+import { renderMd } from "../markdown";
+import { useLive } from "../live";
 import DiffView from "./DiffView.vue";
 import DeliveryReport from "./DeliveryReport.vue";
 import PipelineView from "./PipelineView.vue";
@@ -88,6 +88,7 @@ async function sendRc() {
   error.value = "";
   try {
     await api.sendRequestChanges(props.runId, rcSkip.value);
+    await loadPublished();
     await load();
   } catch (e) {
     error.value = errorText(e);
@@ -96,7 +97,7 @@ async function sendRc() {
   }
 }
 
-const unlisten: (() => void)[] = [];
+const live = useLive();
 
 async function load() {
   try {
@@ -208,6 +209,8 @@ const published = ref<Record<number, string | null>>({});
 const isPublished = (f: Finding) => f.seq in published.value;
 const posting = ref(false);
 const postNote = ref("");
+/** Algum achado não saiu: o aviso não pode parecer sucesso. */
+const postFailed = ref(false);
 async function loadPublished() {
   try {
     published.value = await api.reviewPublished(props.runId);
@@ -221,6 +224,7 @@ async function publish(seqs: number[], requestChanges = false) {
   if (!window.confirm(`${what} ${seqs.length} achado(s)?`)) return;
   posting.value = true;
   postNote.value = "";
+  postFailed.value = false;
   error.value = "";
   try {
     const r = await api.reviewPublish(props.runId, seqs, requestChanges);
@@ -230,6 +234,7 @@ async function publish(seqs: number[], requestChanges = false) {
     if (r.already.length) parts.push(`${r.already.length} já estavam`);
     if (r.failed.length) parts.push(`${r.failed.length} falharam: ${r.failed.map(([n, w]) => `F${n} (${w})`).join("; ")}`);
     postNote.value = parts.join(" · ");
+    postFailed.value = r.failed.length > 0;
   } catch (e) {
     error.value = errorText(e);
   } finally {
@@ -244,9 +249,6 @@ const chatBusy = ref(false);
 const chatProgress = ref<string[]>([]);
 const question = ref("");
 const input = ref<HTMLTextAreaElement | null>(null);
-
-/** Resposta do Claude em Markdown → HTML sanitizado (a resposta pode citar trechos do repositório). */
-const renderMd = (text: string) => DOMPurify.sanitize(marked.parse(text, { async: false, gfm: true, breaks: true }) as string);
 
 function scrollToBottom(smooth = true) {
   nextTick(() => chatScroll.value?.scrollTo({ top: chatScroll.value.scrollHeight, behavior: smooth ? "smooth" : "auto" }));
@@ -307,7 +309,8 @@ async function ask(text?: string) {
   error.value = "";
   try {
     await api.chatAsk(props.runId, q);
-    question.value = "";
+    // a sugestão pronta não apaga o que a pessoa estava escrevendo
+    if (text === undefined) question.value = "";
     chatProgress.value = [];
     nextTick(autosize);
     await loadChat(true);
@@ -366,13 +369,9 @@ const copyAll = () => copyFindings(main.value, "todos");
 const copyAllImprovements = () => copyFindings(improvements.value, "melhorias");
 
 onMounted(async () => {
-  await load();
-  await loadPublished();
-  await loadChat();
-  // pergunta ainda em andamento: reabre direto na conversa (só se a aba existe; sem o run, o painel ficaria vazio)
-  if (chatBusy.value && run.value && run.value.status !== "running") openChat();
-  unlisten.push(
-    await events.onChatUpdate((e) => {
+  // assina antes de ler: o que chegar no meio da leitura não se perde
+  live.on(
+    events.onChatUpdate((e) => {
       if (e.run_id !== props.runId) return;
       if (e.line) {
         chatBusy.value = true;
@@ -383,21 +382,27 @@ onMounted(async () => {
       }
     }),
   );
-  unlisten.push(
-    await events.onReviewLog((e) => {
+  live.on(
+    events.onReviewLog((e) => {
       if (e.run_id === props.runId && run.value) {
         run.value.log.push(e.line);
         scrollLog();
       }
     }),
   );
-  unlisten.push(
-    await events.onReviewUpdate((e) => {
+  live.on(
+    events.onReviewUpdate((e) => {
       if (e.run_id === props.runId) load();
     }),
   );
+  // review começado por outro processo (terminal) não manda eventos
+  live.every(10_000, () => run.value?.status === "running" && load());
+  await load();
+  await loadPublished();
+  await loadChat();
+  // pergunta ainda em andamento: reabre direto na conversa (só se a aba existe; sem o run, o painel ficaria vazio)
+  if (chatBusy.value && run.value && run.value.status !== "running") openChat();
 });
-onUnmounted(() => unlisten.forEach((u) => u()));
 watch(() => props.runId, load);
 </script>
 
@@ -439,7 +444,7 @@ watch(() => props.runId, load);
           <button v-if="run.status === 'running'" class="secondary" @click="cancel">Cancelar</button>
         </div>
         <p v-if="run.error" class="msg error">{{ run.error }}</p>
-        <p v-if="postNote" class="msg ok">{{ postNote }}</p>
+        <p v-if="postNote" :class="['msg', postFailed ? 'warn' : 'ok']">{{ postNote }}</p>
         <p v-if="run.warning" class="msg warn">Aviso: {{ run.warning }}</p>
         <SieveScene v-if="scene" :scene="scene" :held="main.length" v-bind="sceneNow" />
         <PipelineView :run="run" />

@@ -41,6 +41,12 @@ function current(): Trigger {
   return out;
 }
 
+const initial = JSON.stringify(current());
+defineExpose({ dirty: () => badEnv.value.length > 0 || JSON.stringify(current()) !== initial });
+
+/** Marcados que saíram do package.json: continuam à vista, para dar para desmarcar. */
+const missing = computed(() => t.value.scripts.filter((s) => !available.value.includes(s)));
+
 function setKind(k: TriggerKind) {
   t.value.kind = k;
   if (k === "npm" && !t.value.command) t.value.command = "run";
@@ -153,6 +159,10 @@ onUnmounted(() => debounce && clearTimeout(debounce));
           <label v-for="s in available" :key="s" class="check">
             <input type="checkbox" :checked="t.scripts.includes(s)" @change="toggleScript(s)" />
             {{ s }}
+          </label>
+          <label v-for="s in missing" :key="s" class="check">
+            <input type="checkbox" checked @change="toggleScript(s)" />
+            {{ s }} <span class="muted small">(não está mais no package.json)</span>
           </label>
         </template>
         <template v-else>

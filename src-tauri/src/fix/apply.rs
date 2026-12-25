@@ -61,7 +61,8 @@ pub fn safe_path(wt: &Path, file: &str) -> Result<PathBuf, String> {
 }
 
 /// Bloco `[início, fim)` (índices de linha, base 0) onde `existing` está no arquivo.
-/// Prefere as linhas indicadas; senão, a ocorrência mais perto delas.
+/// Prefere as linhas indicadas; senão, a única ocorrência. Com mais de uma, recusa: a mais perto
+/// pode ser a errada, e a pessoa aprovou a troca num lugar só.
 fn locate(file_lines: &[&str], e: &Edit) -> Result<(usize, usize), String> {
     let want = normalize(&block_lines(&e.existing_code));
     if want.is_empty() {
@@ -73,13 +74,17 @@ fn locate(file_lines: &[&str], e: &Edit) -> Result<(usize, usize), String> {
     if fits(hint) {
         return Ok((hint, hint + n));
     }
-    (0..file_lines.len())
-        .filter(|&s| fits(s))
-        .min_by_key(|&s| s.abs_diff(hint))
-        .map(|s| (s, s + n))
-        .ok_or_else(|| {
-            format!("{}:{}: o trecho atual da sugestão não está mais no arquivo; peça uma nova sugestão no chat", e.file, e.line)
-        })
+    let mut found = (0..file_lines.len()).filter(|&s| fits(s));
+    match (found.next(), found.next()) {
+        (Some(s), None) => Ok((s, s + n)),
+        (None, _) => {
+            Err(format!("{}:{}: o trecho atual da sugestão não está mais no arquivo; peça uma nova sugestão no chat", e.file, e.line))
+        }
+        _ => Err(format!(
+            "{}:{}: o trecho atual da sugestão aparece mais de uma vez no arquivo, e nenhuma na linha indicada; peça uma nova sugestão no chat",
+            e.file, e.line
+        )),
+    }
 }
 
 /// `improved` com a indentação do bloco achado no arquivo, caso o agente tenha copiado o trecho
@@ -135,8 +140,9 @@ pub fn plan(wt: &Path, edits: &[Edit]) -> Result<Vec<(PathBuf, String)>, String>
             continue;
         }
         let text = std::fs::read_to_string(&path).map_err(|e| format!("{file}: não consegui ler ({e})"))?;
-        let crlf = text.contains("\r\n");
-        let trailing = text.ends_with('\n');
+        let eol = |l: &str| if l.ends_with("\r\n") { "\r\n" } else { "\n" };
+        // cada linha com a própria quebra: num arquivo misto, só o trecho trocado muda
+        let raw: Vec<&str> = text.split_inclusive('\n').collect();
         let lines: Vec<&str> = text.lines().map(|l| l.strip_suffix('\r').unwrap_or(l)).collect();
         let mut spans: Vec<(usize, usize, Vec<String>)> = Vec::new();
         for e in list {
@@ -148,13 +154,16 @@ pub fn plan(wt: &Path, edits: &[Edit]) -> Result<Vec<(PathBuf, String)>, String>
         if spans.windows(2).any(|w| w[1].0 < w[0].1) {
             return Err(format!("{file}: duas edições da sugestão mexem nas mesmas linhas"));
         }
-        let mut new_lines: Vec<String> = lines.iter().map(|l| (*l).to_owned()).collect();
+        let mut new_lines: Vec<String> = raw.iter().map(|l| (*l).to_owned()).collect();
         for (s, t, improved) in spans.into_iter().rev() {
-            new_lines.splice(s..t, improved);
+            // a última linha pode não ter quebra: vale a da anterior
+            let end = eol(raw[if raw[s].ends_with('\n') { s } else { s.saturating_sub(1) }]);
+            new_lines.splice(s..t, improved.into_iter().map(|l| l + end));
         }
-        let mut new_text = new_lines.join(if crlf { "\r\n" } else { "\n" });
-        if trailing && !new_lines.is_empty() {
-            new_text.push_str(if crlf { "\r\n" } else { "\n" });
+        let mut new_text = new_lines.concat();
+        if !text.ends_with('\n') && new_text.ends_with('\n') {
+            new_text.truncate(new_text.trim_end_matches('\n').len().max(new_text.len() - 1));
+            new_text.truncate(new_text.strip_suffix('\r').map_or(new_text.len(), str::len));
         }
         out.push((path, new_text));
     }
@@ -249,6 +258,27 @@ mod tests {
         assert_eq!(std::fs::read_to_string(fora.join("alvo.txt")).unwrap(), "a\n");
         std::fs::remove_dir_all(&fora).unwrap();
         assert!(check(&wt, &[edit("f.txt", 1, 2, "a\nb", "x"), edit("f.txt", 2, 2, "b", "y")]).unwrap().contains("mesmas linhas"));
+        std::fs::remove_dir_all(&wt).unwrap();
+    }
+
+    #[test]
+    fn trecho_repetido_fora_da_linha_e_recusado() {
+        let wt = tmp("repetido");
+        std::fs::write(wt.join("a.txt"), "x\na\nx\nb\n").unwrap();
+        assert!(check(&wt, &[edit("a.txt", 2, 2, "x", "y")]).unwrap().contains("mais de uma vez"));
+        apply(&wt, &[edit("a.txt", 3, 3, "x", "y")]).unwrap();
+        assert_eq!(std::fs::read_to_string(wt.join("a.txt")).unwrap(), "x\na\ny\nb\n");
+        std::fs::remove_dir_all(&wt).unwrap();
+    }
+
+    #[test]
+    fn quebras_mistas_e_fim_sem_quebra() {
+        let wt = tmp("misto");
+        std::fs::write(wt.join("w.txt"), "a\r\nb\nc").unwrap();
+        apply(&wt, &[edit("w.txt", 3, 3, "c", "C\nD")]).unwrap();
+        assert_eq!(std::fs::read_to_string(wt.join("w.txt")).unwrap(), "a\r\nb\nC\nD");
+        apply(&wt, &[edit("w.txt", 1, 1, "a", "A\nZ")]).unwrap();
+        assert_eq!(std::fs::read_to_string(wt.join("w.txt")).unwrap(), "A\r\nZ\r\nb\nC\nD");
         std::fs::remove_dir_all(&wt).unwrap();
     }
 

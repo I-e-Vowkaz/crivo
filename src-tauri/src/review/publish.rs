@@ -7,7 +7,7 @@
 //! Com `arquivo:linha` no diff, sai preso à linha; senão, como comentário geral com o
 //! `arquivo:linha` no texto. O que já foi publicado fica em `published_findings` e não se repete.
 //!
-//! Antes de sair, cada texto passa pelo `redact_outgoing`: segredo do cofre vira `***` e texto
+//! Antes de sair, cada texto passa pelo `mask_outgoing` e pelo `plain_markdown`: segredo do cofre vira `***` e texto
 //! com cara de credencial não é publicado (o achado fica em `failed`).
 
 use std::sync::Mutex;
@@ -199,11 +199,16 @@ pub fn comment_markdown(f: &FindingView, card_key: Option<&str>) -> String {
     Dialect::Markdown.render(&blocks(f, card_key))
 }
 
-/// Texto do comentário pronto para sair (`redact_outgoing`): os segredos conhecidos viram `***`;
-/// com cara de credencial, `Err` com o motivo e o achado não é publicado.
-pub fn outgoing_body(f: &FindingView, card_key: Option<&str>, secrets: &[String]) -> Result<String, String> {
+/// Texto do comentário pronto para sair: segredo conhecido e trecho com cara de credencial viram
+/// `***`, e nada que o agente escreveu notifica alguém ou aciona um bot.
+pub fn outgoing_body(f: &FindingView, card_key: Option<&str>, secrets: &[String]) -> String {
+    outgoing_text(&comment_markdown(f, card_key), secrets)
+}
+
+/// O mesmo, para um texto solto.
+pub fn outgoing_text(text: &str, secrets: &[String]) -> String {
     let refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
-    super::redact_outgoing(&comment_markdown(f, card_key), &refs)
+    super::outgoing::plain_markdown(&super::outgoing::mask_outgoing(text, &refs))
 }
 
 /// Bug que vale publicar: passou na validação e o Opus não o derrubou.
@@ -278,6 +283,53 @@ pub fn target(conn: &Connection, run_id: &str) -> AppResult<(RepoRef, i64, Strin
     .ok_or_else(|| AppError::Invalid("review concluído de PR não encontrado (review de branch local não tem onde publicar)".into()))
 }
 
+/// Marca o que começou nesta rodada para sair no PR sozinho: se ela for cortada no meio (serve
+/// reiniciado, evento novo de outro PR da task), a varredura publica.
+pub fn mark_pending(conn: &Connection, pr_ids: &[i64], since: &str) -> AppResult<()> {
+    for id in pr_ids {
+        conn.execute(
+            "UPDATE review_runs SET publish_state = 'pending' WHERE pr_id = ?1 AND started_at >= ?2 AND publish_state IS NULL",
+            params![id, since],
+        )?;
+    }
+    Ok(())
+}
+
+/// Quantas vezes a publicação de um review é tentada.
+const MAX_TRIES: i64 = 5;
+
+/// Guarda como foi a tentativa: a que falhou volta na próxima varredura.
+pub fn note_attempt(conn: &Connection, run_id: &str, ok: bool) -> AppResult<()> {
+    let sql = if ok {
+        "UPDATE review_runs SET publish_state = 'done' WHERE id = ?1"
+    } else {
+        "UPDATE review_runs SET publish_tries = publish_tries + 1 WHERE id = ?1"
+    };
+    conn.execute(sql, [run_id])?;
+    Ok(())
+}
+
+/// Reviews concluídos que faltam sair no PR, só enquanto o commit revisado é a ponta dele.
+pub fn unpublished(conn: &Connection) -> AppResult<Vec<(String, String)>> {
+    let rows: Vec<(String, RepoRef, i64)> = conn
+        .prepare(
+            "SELECT rr.id, r.provider, r.workspace, r.slug, p.bb_id
+             FROM review_runs rr JOIN pull_requests p ON p.id = rr.pr_id JOIN repositories r ON r.id = p.repository_id
+             WHERE rr.status = 'completed' AND rr.publish_state = 'pending' AND rr.publish_tries < ?1
+               AND p.state = 'OPEN' AND p.source_sha != '' AND substr(rr.source_sha, 1, length(p.source_sha)) = p.source_sha
+             ORDER BY rr.started_at",
+        )?
+        .query_map([MAX_TRIES], |r| Ok((r.get(0)?, RepoRef::from_row(&r.get::<_, String>(1)?, r.get(2)?, r.get(3)?)?, r.get(4)?)))?
+        .collect::<Result<_, _>>()?;
+    let mut out = Vec::new();
+    for (id, repo, number) in rows {
+        if crate::hosting::monitored(conn, &repo)?.is_some() {
+            out.push((id, repo.label(number)));
+        }
+    }
+    Ok(out)
+}
+
 /// Publica os achados do review no PR dele. O caminho é um só para o botão, o terminal e o
 /// webhook, nos dois provedores.
 pub async fn publish(db: &Mutex<Connection>, store: &dyn SecretStore, run_id: &str, opts: Opts<'_>) -> AppResult<PublishResult> {
@@ -326,16 +378,8 @@ async fn publish_with(
             out.already.push(f.seq);
             continue;
         }
-        match outgoing_body(f, card_key, secrets) {
-            Ok(body) => {
-                let anchor = (f.in_diff != Some(false)).then(|| f.file.clone().zip(f.line)).flatten();
-                items.push(OutComment { seq: f.seq, body, anchor });
-            }
-            Err(why) => {
-                eprintln!("publicação: F{} de {run_id} não publicado: {why}", f.seq);
-                out.failed.push((f.seq, why));
-            }
-        }
+        let anchor = (f.in_diff != Some(false)).then(|| f.file.clone().zip(f.line)).flatten();
+        items.push(OutComment { seq: f.seq, body: outgoing_body(f, card_key, secrets), anchor });
     }
     if items.is_empty() {
         return Ok(out);
@@ -409,11 +453,11 @@ mod tests {
     fn achado_publicado_sem_segredo() {
         let mut f = bug();
         f.description = Some("O .env tem BITBUCKET_TOKEN=tok-secreto-123456.".into());
-        let body = outgoing_body(&f, None, &["tok-secreto-123456".to_owned()]).unwrap();
+        let body = outgoing_body(&f, None, &["tok-secreto-123456".to_owned()]);
         assert!(body.contains("BITBUCKET_TOKEN=***.") && !body.contains("tok-secreto"), "{body}");
         f.description = Some("chave: AKIAIOSFODNN7EXAMPLE".into());
-        let err = outgoing_body(&f, None, &[]).unwrap_err();
-        assert!(err.contains("AWS") && !err.contains("AKIAIOSF"), "{err}");
+        let body = outgoing_body(&f, None, &[]);
+        assert!(body.contains("chave: AKIA***") && body.contains("Falta transação"), "o achado sai, sem a chave: {body}");
     }
 
     #[test]

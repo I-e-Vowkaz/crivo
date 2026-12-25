@@ -193,12 +193,21 @@ pub fn run(argv: &[String]) -> i32 {
         Ok(c) => c,
         Err(code) => return code,
     };
+    // com a trava na mão, o que está "em andamento" sem dono vivo é de uma rodada que caiu, e
+    // esconderia o PR para sempre. Com a janela aberta, pode ser dela
+    if !a.dry_run && !super::serve::app_open(&crate::data_dir_headless()) {
+        let marked = cli.state.db.lock().map_err(|_| "banco indisponível".to_owned()).and_then(|c| review::mark_interrupted(&c).map_err(|e| e.to_string()));
+        if let Err(e) = marked {
+            eprintln!("não consegui marcar as execuções interrompidas: {e}");
+        }
+    }
     install_signals();
     tauri::async_runtime::block_on(main(cli, a))
 }
 
 async fn main(cli: std::sync::Arc<review::CliHost>, a: Args) -> i32 {
     let started = Instant::now();
+    let _watcher = super::cancel_on_stop(cli.clone());
     if !a.no_sync {
         match commands::sync_all_with(&cli.state.db, secrets_store(&cli), Some(Scope::All)).await {
             Ok(r) => {
@@ -253,6 +262,9 @@ async fn main(cli: std::sync::Arc<review::CliHost>, a: Args) -> i32 {
     let mut tasks = Vec::new();
     let mut errors = 0usize;
     for p in &todo {
+        if STOP.load(Ordering::SeqCst) {
+            break;
+        }
         let over = cli.state.db.lock().ok().and_then(|c| review::budget::blocked(&c, &p.repo).unwrap_or_else(|e| Some(e.to_string())));
         if let Some(why) = over {
             eprintln!("[{}] {why}", p.label);

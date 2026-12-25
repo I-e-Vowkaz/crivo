@@ -29,23 +29,34 @@ const busy = ref(false);
 const hiddenProjects = ref<string[]>([]);
 const message = ref<{ kind: "ok" | "error"; text: string } | null>(null);
 
+/** Os campos já têm o que está salvo. Antes disso, Salvar gravaria os vazios por cima. */
+const ready = ref(false);
+
 async function load() {
   try {
-    info.value = await api.appInfo();
-    email.value = (await api.settingGet<string>("bitbucket.email")) ?? "";
-    workspace.value = (await api.settingGet<string>("bitbucket.workspace")) ?? "";
-    const r = await api.settingGet<string[] | string>("bitbucket.repos");
-    githubRepos.value = ((await api.settingGet<string[]>("github.repos")) ?? []).join(", ");
-    githubMode.value = (await api.settingGet<string>("github.auth_mode")) ?? "gh";
-    githubTokenSaved.value = (await api.secretStatus("github")).saved;
+    const get = api.settingGet;
+    email.value = (await get<string>("bitbucket.email")) ?? "";
+    workspace.value = (await get<string>("bitbucket.workspace")) ?? "";
+    const r = await get<string[] | string>("bitbucket.repos");
     monitored.value = Array.isArray(r) ? r : (r ?? "").split(",").map((x) => x.trim()).filter(Boolean);
-    reposRoot.value = (await api.settingGet<string>("repos.root")) ?? "";
-    jiraSiteInput.value = (await api.settingGet<string>("jira.site")) ?? "";
-    syncScope.value = (await api.settingGet<string>("sync.scope")) === "all" ? "all" : "mine";
+    githubRepos.value = ((await get<string[]>("github.repos")) ?? []).join(", ");
+    githubMode.value = (await get<string>("github.auth_mode")) ?? "gh";
+    reposRoot.value = (await get<string>("repos.root")) ?? "";
+    jiraSiteInput.value = (await get<string>("jira.site")) ?? "";
+    syncScope.value = (await get<string>("sync.scope")) === "all" ? "all" : "mine";
+    hiddenProjects.value = (await get<string[]>("branches.hidden")) ?? [];
+    ready.value = true;
+  } catch (e) {
+    message.value = { kind: "error", text: errorText(e) };
+    return;
+  }
+  // o cofre pode falhar (sem Secret Service, por exemplo) sem levar os campos junto
+  try {
+    info.value = await api.appInfo();
+    githubTokenSaved.value = (await api.secretStatus("github")).saved;
     tokenSaved.value = (await api.secretStatus("bitbucket")).saved;
     account.value = await api.bitbucketAccount();
     if (tokenSaved.value) loadRepos();
-    hiddenProjects.value = (await api.settingGet<string[]>("branches.hidden")) ?? [];
   } catch (e) {
     message.value = { kind: "error", text: errorText(e) };
   }
@@ -175,7 +186,7 @@ onMounted(load);
       <label class="wide">Repositórios monitorados (owner/repo, separados por vírgula)
         <input v-model="githubRepos" placeholder="minha-org/meu-repo" />
       </label>
-      <div><button type="submit" :disabled="busy">Salvar repositórios</button></div>
+      <div><button type="submit" :disabled="busy || !ready">Salvar repositórios</button></div>
     </form>
     <p class="muted small">Autenticação atual: {{ githubMode === "token" ? "token" : "GitHub CLI" }} {{ githubAccount ? `(${githubAccount})` : "" }}</p>
     <div class="token">
@@ -207,7 +218,7 @@ onMounted(load);
           <option value="all">Todos os PRs abertos dos repositórios (agente autônomo)</option>
         </select>
       </label>
-      <div><button type="submit" :disabled="busy">Salvar</button></div>
+      <div><button type="submit" :disabled="busy || !ready">Salvar</button></div>
     </form>
   </section>
   <section class="card">
@@ -244,7 +255,7 @@ onMounted(load);
         <p v-else-if="tokenSaved && !reposLoading && !reposError" class="muted small">Nenhum repositório encontrado.</p>
         <p class="muted small">Mudou o workspace? Salve e use "Atualizar lista". A seleção só vale depois de Salvar.</p>
       </div>
-      <div><button type="submit" :disabled="busy">Salvar</button></div>
+      <div><button type="submit" :disabled="busy || !ready">Salvar</button></div>
     </form>
 
     <div class="token">

@@ -78,6 +78,69 @@ pub fn redact_outgoing(text: &str, secrets: &[&str]) -> Result<String, String> {
     }
 }
 
+/// Como `redact_outgoing`, para os achados: o trecho com cara de credencial também vira `***` e o
+/// resto sai. Um PR que vaza uma chave é justamente o achado que não pode se perder.
+pub fn mask_outgoing(text: &str, secrets: &[&str]) -> String {
+    let mut out = Redactor::new(secrets.iter().map(|s| s.to_string())).redact(text);
+    while let Some(i) = out.find("-----BEGIN ").filter(|_| looks_secret(&out).is_some_and(|w| w.starts_with("chave privada"))) {
+        // da chave até o fim dela ou, sem fim, até o fim do texto
+        let end = out[i..].find("-----END ").map_or(out.len(), |e| {
+            let after = i + e + "-----END ".len();
+            out[after..].find("-----").map_or(out.len(), |f| after + f + 5)
+        });
+        out.replace_range(i..end, "***");
+    }
+    for prefix in ["ATATT", "sk-ant-", "ghp_", "gho_", "ghs_", "ghu_", "github_pat_", "AKIA"] {
+        let mut from = 0;
+        while let Some(i) = out[from..].find(prefix).map(|i| i + from + prefix.len()) {
+            let len = out[i..].chars().take_while(|c| token_char(*c)).count(); // só ASCII: 1 byte cada
+            if len >= 10 {
+                out.replace_range(i..i + len, "***");
+            }
+            from = i;
+        }
+    }
+    out
+}
+
+/// O texto de um agente que leu o PR, pronto para ser escrito nele: fora de código, `@nome` não
+/// notifica ninguém, HTML aparece como texto e `/comando` não aciona outro bot.
+pub fn plain_markdown(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 16);
+    let (mut i, mut line_start, mut before) = (0, true, None::<char>);
+    while let Some(c) = text[i..].chars().next() {
+        if c == '`' {
+            // trecho de código: até a próxima sequência com o mesmo número de crases
+            let ticks = text[i..].chars().take_while(|c| *c == '`').count();
+            let mut end = i + ticks;
+            let mut close = None;
+            while let Some(j) = text[end..].find('`').map(|j| j + end) {
+                let run = text[j..].chars().take_while(|c| *c == '`').count();
+                end = j + run;
+                if run == ticks {
+                    close = Some(end);
+                    break;
+                }
+            }
+            let stop = close.unwrap_or(i + ticks);
+            out.push_str(&text[i..stop]);
+            (i, line_start, before) = (stop, false, Some('`'));
+            continue;
+        }
+        let next = text[i + c.len_utf8()..].chars().next();
+        match c {
+            '@' if next.is_some_and(char::is_alphanumeric) && !before.is_some_and(char::is_alphanumeric) => out.push_str("@\u{200b}"),
+            '<' if next.is_some_and(|n| n.is_ascii_alphabetic() || matches!(n, '/' | '!' | '?')) => out.push_str("&lt;"),
+            '/' if line_start && next.is_some_and(char::is_alphabetic) => out.push_str("\u{200b}/"),
+            _ => out.push(c),
+        }
+        line_start = c == '\n' || (line_start && c.is_whitespace());
+        before = Some(c);
+        i += c.len_utf8();
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -87,6 +150,24 @@ mod tests {
     fn troca_os_segredos_conhecidos() {
         let got = redact_outgoing("token tok-secreto-123456 e segredo-do-webhook-1; abc", &["tok-secreto-123456", "segredo-do-webhook-1", "abc"]);
         assert_eq!(got.unwrap(), "token *** e ***; abc");
+    }
+
+    #[test]
+    fn achado_que_cita_credencial_sai_mascarado() {
+        let t = "A chave ação AKIAABCDEFGHIJKLMNOP está no código:\n-----BEGIN RSA PRIVATE KEY-----\nMIIE\n-----END RSA PRIVATE KEY-----\nfim meu-token-1234";
+        let got = mask_outgoing(t, &["meu-token-1234"]);
+        assert_eq!(got, "A chave ação AKIA*** está no código:\n***\nfim ***");
+        assert!(redact_outgoing(&got, &[]).is_ok());
+        assert_eq!(mask_outgoing("-----BEGIN EC PRIVATE KEY-----\nMIIE", &[]), "***");
+        assert_eq!(mask_outgoing("-----BEGIN CERTIFICATE-----\nx", &[]), "-----BEGIN CERTIFICATE-----\nx");
+    }
+
+    #[test]
+    fn markdown_do_agente_nao_notifica_nem_esconde() {
+        assert_eq!(plain_markdown("use `@Injectable` e não @ana; e-mail a@b.c"), "use `@Injectable` e não @\u{200b}ana; e-mail a@b.c");
+        assert_eq!(plain_markdown("/approve\n  /merge a/b"), "\u{200b}/approve\n  \u{200b}/merge a/b");
+        assert_eq!(plain_markdown("<!-- x\n```html\n<b>@x</b>\n```\na < b"), "&lt;!-- x\n```html\n<b>@x</b>\n```\na < b");
+        assert_eq!(plain_markdown("crase ` sozinha @ana"), "crase ` sozinha @\u{200b}ana");
     }
 
     #[test]

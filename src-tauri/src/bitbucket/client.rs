@@ -40,7 +40,9 @@ pub struct Client {
 
 impl Client {
     pub fn new(email: &str, token: &str) -> AppResult<Self> {
-        Self::with_base(API, email, token)
+        // só no build de desenvolvimento, `CRIVO_BITBUCKET_API` troca o endereço (`scripts/bitbucket_demo.py`)
+        let fake = if cfg!(debug_assertions) { std::env::var("CRIVO_BITBUCKET_API").ok() } else { None };
+        Self::with_base(fake.as_deref().unwrap_or(API), email, token)
     }
 
     pub fn with_base(base: &str, email: &str, token: &str) -> AppResult<Self> {

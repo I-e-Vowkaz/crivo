@@ -98,7 +98,8 @@ fn read_inside(wt: &Path, rel: &str) -> Option<String> {
             return None;
         }
     }
-    if !std::fs::symlink_metadata(&p).ok()?.is_file() {
+    let meta = std::fs::symlink_metadata(&p).ok()?;
+    if !meta.is_file() || meta.len() > MAX_FILE {
         return None;
     }
     String::from_utf8(std::fs::read(&p).ok()?).ok().filter(|t| !t.trim().is_empty())
@@ -169,30 +170,51 @@ fn split_outside_braces(v: &str) -> Vec<&str> {
     out
 }
 
-/// `src/*.{ts,vue}` → `src/*.ts` e `src/*.vue` (grupos aninhados ou repetidos também).
+/// Limites do que vem do PR: um arquivo de regra gigante ou um glob como `{a,b}{a,b}…` (2ⁿ padrões)
+/// não pode esgotar a memória nem prender o app.
+const MAX_FILE: u64 = 256 * 1024;
+const MAX_PATTERNS: usize = 256;
+
+/// `src/*.{ts,vue}` → `src/*.ts` e `src/*.vue` (grupos aninhados ou repetidos também), até `MAX_PATTERNS`.
 fn expand_braces(pattern: &str) -> Vec<String> {
-    let Some(open) = pattern.find('{') else { return vec![pattern.to_owned()] };
-    let mut depth = 0;
-    let close = pattern[open..].char_indices().find_map(|(i, c)| {
-        match c {
-            '{' => depth += 1,
-            '}' => depth -= 1,
-            _ => {}
+    let (mut todo, mut out) = (vec![pattern.to_owned()], Vec::new());
+    while let Some(p) = todo.pop() {
+        if out.len() >= MAX_PATTERNS {
+            break;
         }
-        (depth == 0).then_some(open + i)
-    });
-    let Some(close) = close else { return vec![pattern.to_owned()] };
-    let (head, tail) = (&pattern[..open], &pattern[close + 1..]);
-    split_outside_braces(&pattern[open + 1..close])
-        .into_iter()
-        .flat_map(|alt| expand_braces(&format!("{head}{alt}{tail}")))
-        .collect()
+        let mut depth = 0;
+        let group = p.find('{').and_then(|open| {
+            let close = p[open..].char_indices().find_map(|(i, c)| {
+                match c {
+                    '{' => depth += 1,
+                    '}' => depth -= 1,
+                    _ => {}
+                }
+                (depth == 0).then_some(open + i)
+            })?;
+            Some((open, close))
+        });
+        let Some((open, close)) = group else {
+            out.push(p);
+            continue;
+        };
+        let alts = split_outside_braces(&p[open + 1..close]);
+        todo.extend(alts.into_iter().take(MAX_PATTERNS).rev().map(|alt| format!("{}{alt}{}", &p[..open], &p[close + 1..])));
+    }
+    out
 }
 
 fn applies(meta: &Meta, changed: &[&str]) -> bool {
     meta.always
         || meta.globs.is_empty()
-        || meta.globs.iter().flat_map(|g| expand_braces(g)).any(|g| changed.iter().any(|f| glob_match(&g, f)))
+        || meta
+            .globs
+            .iter()
+            .take(MAX_PATTERNS)
+            .filter(|g| g.len() <= 1024)
+            .flat_map(|g| expand_braces(g))
+            .take(MAX_PATTERNS)
+            .any(|g| changed.iter().any(|f| glob_match(&g, f)))
 }
 
 /// Glob com `**` (zero ou mais pastas), `*` e `?` (dentro de um nome). Padrão sem `/` casa com
@@ -208,20 +230,32 @@ fn glob_match(pattern: &str, path: &str) -> bool {
 }
 
 fn segs_match(p: &[&str], s: &[&str]) -> bool {
-    match p.first() {
-        None => s.is_empty(),
-        Some(&"**") => segs_match(&p[1..], s) || (!s.is_empty() && segs_match(p, &s[1..])),
-        Some(seg) => !s.is_empty() && seg_match(seg.as_bytes(), s[0].as_bytes()) && segs_match(&p[1..], &s[1..]),
-    }
+    wildcard(p, s, |seg| *seg == "**", |seg, name| seg_match(seg.as_bytes(), name.as_bytes()))
 }
 
 fn seg_match(p: &[u8], s: &[u8]) -> bool {
-    match p.first() {
-        None => s.is_empty(),
-        Some(b'*') => seg_match(&p[1..], s) || (!s.is_empty() && seg_match(p, &s[1..])),
-        Some(b'?') => !s.is_empty() && seg_match(&p[1..], &s[1..]),
-        Some(c) => s.first() == Some(c) && seg_match(&p[1..], &s[1..]),
+    wildcard(p, s, |c| *c == b'*', |c, x| *c == b'?' || c == x)
+}
+
+/// Curinga sem recursão: só volta ao último `*`, então o custo é no máximo `p × s`.
+fn wildcard<P, S>(p: &[P], s: &[S], star: impl Fn(&P) -> bool, one: impl Fn(&P, &S) -> bool) -> bool {
+    let (mut i, mut j) = (0, 0);
+    let mut last: Option<(usize, usize)> = None;
+    while j < s.len() {
+        if i < p.len() && star(&p[i]) {
+            last = Some((i, j));
+            i += 1;
+        } else if i < p.len() && one(&p[i], &s[j]) {
+            i += 1;
+            j += 1;
+        } else if let Some((pi, sj)) = last {
+            (i, j) = (pi + 1, sj + 1);
+            last = Some((pi, sj + 1));
+        } else {
+            return false;
+        }
     }
+    p[i..].iter().all(star)
 }
 
 #[cfg(test)]
@@ -236,6 +270,17 @@ mod tests {
         assert!(applies(&meta, &["src/a/b.ts"]));
         assert!(applies(&meta, &["app/Models/User.php"]));
         assert!(!applies(&meta, &["src/a.php"]));
+    }
+
+    #[test]
+    fn glob_hostil_nao_prende_nem_esgota() {
+        let start = std::time::Instant::now();
+        let meta = Meta { globs: vec!["{a,b}".repeat(40), format!("{}b", "*a".repeat(30)), "**/".repeat(40) + "x"], ..Meta::default() };
+        let long = "a".repeat(200);
+        let deep = "a/".repeat(60) + "y";
+        assert!(!applies(&meta, &[&long, &deep]));
+        assert!(expand_braces(&"{a,b}".repeat(40)).len() <= MAX_PATTERNS);
+        assert!(start.elapsed() < std::time::Duration::from_secs(2));
     }
 
     #[test]

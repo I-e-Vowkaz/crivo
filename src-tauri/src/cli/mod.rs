@@ -203,6 +203,28 @@ extern "C" fn on_signal(_: libc::c_int) {
     }
 }
 
+/// Ctrl+C ou SIGTERM: cancela as execuções (o review mata os processos do claude e remove o
+/// worktree). Continua olhando, porque uma execução pode começar logo depois do sinal.
+pub(super) fn cancel_on_stop(cli: Arc<CliHost>) -> tauri::async_runtime::JoinHandle<()> {
+    tauri::async_runtime::spawn(async move {
+        let mut told = false;
+        loop {
+            if STOP.load(Ordering::SeqCst) {
+                if !told {
+                    eprintln!("cancelando…");
+                    told = true;
+                }
+                for ctl in cli.state.reviews.lock().unwrap_or_else(|e| e.into_inner()).values() {
+                    if !ctl.is_cancelled() {
+                        ctl.cancel();
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    })
+}
+
 pub(super) fn install_signals() {
     unsafe {
         libc::signal(libc::SIGINT, on_signal as *const () as libc::sighandler_t);
@@ -292,27 +314,16 @@ async fn main(cli: Arc<CliHost>, a: Args) -> i32 {
         }
     };
 
-    // Ctrl+C ou SIGTERM: cancela as execuções (o review mata os processos do claude e remove
-    // o worktree) e espera o fim delas
-    let watcher_cli = cli.clone();
-    let watcher = tauri::async_runtime::spawn(async move {
-        loop {
-            if STOP.load(Ordering::SeqCst) {
-                eprintln!("cancelando…");
-                for ctl in watcher_cli.state.reviews.lock().unwrap().values() {
-                    ctl.cancel();
-                }
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        }
-    });
+    let watcher = cancel_on_stop(cli.clone());
 
     let started = Instant::now();
     let mut runs: Vec<(Target, String)> = Vec::new();
     let mut tasks = Vec::new();
     let mut start_errors = 0;
     for t in &targets {
+        if STOP.load(Ordering::SeqCst) {
+            break;
+        }
         let launched = match t {
             Target::Pr { id, .. } => review::start_run(host.clone(), *id),
             Target::Local { slug, branch } => review::start_branch_run(host.clone(), slug.clone(), branch.clone()).await,

@@ -49,6 +49,11 @@ impl Kind {
         }
     }
 
+    /// O clone consegue buscar o código de um PR de fork? O GitHub publica `refs/pull/N/head`.
+    pub fn fetches_forks(self) -> bool {
+        self == Kind::Github
+    }
+
     /// Pedir mudanças (`REQUEST_CHANGES`) só existe no GitHub; no Bitbucket o Crivo só comenta.
     pub fn can_request_changes(self) -> bool {
         matches!(self, Kind::Github)

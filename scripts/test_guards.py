@@ -56,6 +56,7 @@ for f in (os.path.join(wt, "app", "x.php"), os.path.join(run_dir, "card.md"), os
 os.symlink(outside, os.path.join(wt, "link"))
 os.symlink(os.path.join(home, ".ssh"), os.path.join(wt, "chaves"))
 os.symlink(outside, os.path.join(wt, "app", "interno"))
+os.symlink(outside, os.path.join(wt, "a[x]b"))
 ENV = {"HOME": home, "CRIVO_PATH_ROOTS": json.dumps([wt, run_dir]), "CRIVO_PATH_DENY": json.dumps([data])}
 # raiz larga demais (o HOME inteiro): os dotfiles continuam negados
 ENV_HOME = {**ENV, "CRIVO_PATH_ROOTS": json.dumps([home])}
@@ -86,6 +87,10 @@ PATHS = [  # (ferramenta, entrada, env, bloqueia?, descrição)
     ("Glob", {"pattern": "../../*"}, ENV, True, "Glob com .."),
     ("Glob", {"pattern": "app/**/../../../../*"}, ENV, True, "Glob com .. depois do curinga"),
     ("Read", {"file_path": os.path.join(wt, "app", "x.php")}, {"HOME": home}, True, "sem CRIVO_PATH_ROOTS: nega tudo"),
+    ("mcp__atlassian__getJiraIssue", {"issueIdOrKey": "PROJ-1"}, {**ENV, "CRIVO_JIRA_KEY": "PROJ-1"}, False, "o card do PR"),
+    ("mcp__atlassian__getJiraIssue", {"issueIdOrKey": "PROJ-2"}, {**ENV, "CRIVO_JIRA_KEY": "PROJ-1"}, True, "outro card"),
+    ("mcp__atlassian__getJiraIssue", {"issueIdOrKey": "PROJ-2"}, {**ENV, "CRIVO_JIRA_KEY": ""}, True, "PR sem card"),
+    ("mcp__atlassian__getJiraIssue", {"issueIdOrKey": "PROJ-2"}, ENV, False, "etapa do review"),
 ]
 for tool, inp, env, block, why in PATHS:
     drop = () if "CRIVO_PATH_ROOTS" in env else ("CRIVO_PATH_ROOTS", "CRIVO_PATH_DENY")
@@ -144,6 +149,29 @@ BASH = [  # (comando, bloqueia?)
     ("ls; python3 -c 'print(1)'", True),
     ("ls\nbash app/x.sh", True),
     ("cat 'x", True),
+    # o que o bash entende diferente de um separador de palavras simples
+    ("echo x #'\nid\n#'", True),
+    ("printf -v PATH app", True),
+    ("test -v 'a[$(id)]'", True),
+    ("git grep -nO x", True),
+    ("git grep --op=id x", True),
+    ("git grep -f app/interno", True),
+    ("(echo x)>app/novo", True),
+    ("echo x >| app/novo", True),
+    ("cat <<X\n$(id)\nX", True),
+    (f"cat {home}/.s{{s..s}}h/id_rsa", True),
+    ('cat ../$@../../app.db', True),
+    (f"cat {home}/.[^x]sh/id_rsa", True),
+    ("cd nao-existe; cd ..; cat ../../app.db", True),
+    ("cd app || cat interno; cat app/interno", True),
+    ("cat 'a[x]b'", True),
+    ("cat a[x]b", True),
+    ("cat a?x?b", True),
+    ("cat l*", True),
+    ("git diff --outp=x", True),
+    ("grep -n 'a{1,2}' app/x.php | head -3", False),
+    ("grep -rnE '(foo|bar)#' app", False),
+    ("git log --oneline HEAD~3..HEAD -- 'app/*.php'", False),
 ]
 for cmd, block in BASH:
     got = run("guard-bash.py", "Bash", {"command": cmd}, env=ENV, cwd=wt) == 2

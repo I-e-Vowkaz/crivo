@@ -164,7 +164,9 @@ async fn process(
         return StatusCode::BAD_REQUEST;
     };
     // só chamada assinada e legível entra no conjunto dos já vistos
-    if let Some(id) = uuid {
+    // comentário tem a própria marca de respondido, no banco: se o chat recusou antes de começar, o
+    // reenvio do mesmo evento pelo provedor ainda vale
+    if let Some(id) = uuid.filter(|_| !matches!(ev, Some(Event::Comment(_)))) {
         if !sh.seen.lock().unwrap_or_else(|e| e.into_inner()).first_time(id) {
             return StatusCode::OK;
         }

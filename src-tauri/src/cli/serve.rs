@@ -123,7 +123,7 @@ fn lock_outcome<T>(r: Result<Option<T>, String>) -> Result<T, (i32, String)> {
 
 /// A janela do app está aberta? (`app.pid` na pasta de dados com o processo vivo e deste
 /// programa.)
-fn app_open(dir: &Path) -> bool {
+pub(super) fn app_open(dir: &Path) -> bool {
     review::pid_alive(&dir.join(crate::APP_PID_FILE))
 }
 
@@ -279,6 +279,9 @@ pub fn run(argv: &[String]) -> i32 {
     tauri::async_runtime::block_on(main(cli, s))
 }
 
+/// Tamanho mínimo do segredo, o mesmo da tela.
+use crate::webhook::control::MIN_SECRET;
+
 fn webhook_secret(cli: &CliHost) -> Result<String, String> {
     cli.state
         .secrets
@@ -301,6 +304,11 @@ async fn wait_stop() {
 
 async fn main(cli: Arc<CliHost>, s: Setup) -> i32 {
     let secret = match webhook_secret(&cli) {
+        // o segredo é a única porta do receptor, que pode estar aberto para a internet
+        Ok(s) if s.trim().len() < MIN_SECRET => {
+            eprintln!("o segredo do webhook tem menos de {MIN_SECRET} caracteres; gere outro (ex.: openssl rand -hex 32)");
+            return 2;
+        }
         Ok(s) => s,
         Err(e) => {
             eprintln!("{e}");
@@ -333,7 +341,8 @@ async fn main(cli: Arc<CliHost>, s: Setup) -> i32 {
     };
     // worktrees de chat que um serve anterior (ou o app) deixou
     if let Ok(root) = cli.state.db.lock().map_err(|_| ()).and_then(|c| review::repos_root(&c).map_err(|_| ())) {
-        review::chat::cleanup_worktrees(crate::data_dir_headless().join("runs"), root).await;
+        let stale = review::chat::stale_worktrees(&crate::data_dir_headless().join("runs"));
+        review::chat::cleanup_worktrees(stale, root).await;
     }
     eprintln!(
         "serve: ouvindo em http://{}/webhook ({}, até {} PR(s) ao mesmo tempo, melhorias {})",
@@ -353,7 +362,8 @@ async fn main(cli: Arc<CliHost>, s: Setup) -> i32 {
     let end = receiver::run(host, listener, secret.trim().as_bytes().to_vec(), accounts, s.cfg, stop, Log::default()).await;
     let root = cli.state.db.lock().ok().and_then(|c| review::repos_root(&c).ok());
     if let Some(root) = root {
-        review::chat::cleanup_worktrees(crate::data_dir_headless().join("runs"), root).await;
+        let stale = review::chat::stale_worktrees(&crate::data_dir_headless().join("runs"));
+        review::chat::cleanup_worktrees(stale, root).await;
     }
     eprintln!("serve: parado");
     exit_code(end)

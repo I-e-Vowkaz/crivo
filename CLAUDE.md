@@ -37,6 +37,10 @@ Não use Docker para desenvolver. O `packaging/deb` já existia e é opcional.
 - `npm run assets`: gera `src/tokens.css`, `docs/tokens.css` e `docs/art.js`; rode depois de mudar `tokens.json` ou `art.ts`
 - `npm run art`: mostra os quadros da peneira no terminal; `npm run art reviewing -- --play` anima
 - `python3 scripts/webhook_demo.py`: prova o webhook de ponta a ponta, com GitHub e `claude` falsos; `--janela` testa o receptor do app
+- `python3 scripts/bitbucket_demo.py`: o mesmo com o Bitbucket, mais a resposta a comentário
+- `python3 scripts/fix_demo.py`: prova a correção de comentários, do pedido ao push, com um committer que tenta trapacear
+- `node scripts/ui_demo.mjs`: prova as telas num Chrome sem janela, com backend falso; rode depois de `npm run build`
+- `python3 scripts/window_demo.py`: prova que abrir o app de novo não derruba o primeiro (abre uma janela)
 
 **Nunca rode o app ou os comandos contra o banco real para testar.** Ele fica em `~/.local/share/com.vowkaz.crivo` e migra ao abrir. Aponte `HOME` e `XDG_DATA_HOME` para uma pasta temporária.
 
@@ -64,10 +68,10 @@ Não use Docker para desenvolver. O `packaging/deb` já existia e é opcional.
 - **Os agentes não recebem tokens.** Só o backend fala com o provedor.
 - **`REQUEST_CHANGES` só com clique.** Nenhum caminho automático pede mudanças.
 - **Webhook:** nada é lido do corpo antes de conferir a assinatura. Repositório não cadastrado e commit já revisado são ignorados.
-- **Texto que sai para o PR** passa por `review/outgoing.rs`, que segura segredos.
+- **Texto que sai para o PR** passa por `review/outgoing.rs`: nos achados, segredo vira `***`; numa resposta a comentário, texto com cara de credencial não sai. Menção, HTML e `/comando` escritos pelo agente são desarmados.
 - **Bitbucket:** o token aceita leitura e `write:pullrequest`. Qualquer outro escopo de escrita é recusado.
 - **Migration publicada não muda.** Crie outra.
-- **Um processo por banco:** `serve` e `review-open` dividem o `review-open.lock`, e o `serve` não sobe com o app aberto.
+- **Um processo por banco:** `serve` e `review-open` dividem o `review-open.lock`, e o `serve` não sobe com o app aberto. A janela tem a própria trava (`app.lock`): abrir de novo só traz a primeira para a frente.
 - O repositório é público: nada de nomes de empresa, cards reais, e-mails, credenciais ou caminhos pessoais.
 
 ## Interface

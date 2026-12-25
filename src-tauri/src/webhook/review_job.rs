@@ -8,7 +8,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use super::event::{ClosedEvent, PrEvent};
 use super::receiver::Log;
 use super::scheduler::Scheduler;
-use crate::hosting::{RepoRef, Scope};
+use crate::hosting::{Provider, RepoRef, Scope};
 use crate::{cleanup, commands};
 use crate::db;
 use crate::error::{AppError, AppResult};
@@ -129,6 +129,16 @@ pub async fn closed(host: Host, log: Log, ev: ClosedEvent) {
         Ok(None) => return,
         Err(e) => return eprintln!("[{label}] não consegui ler o banco: {e}"),
     };
+    // o evento pode ser um reenvio antigo de um PR reaberto: só apaga com a confirmação do provedor
+    let now = match Provider::connect(ev.repo.kind, &state.db, state.secrets.as_ref()).await {
+        Ok(p) => p.pr_state(&ev.repo, ev.pr).await,
+        Err(e) => Err(e),
+    };
+    let now = match now {
+        Ok(s) if s.closed().is_some() => s,
+        Ok(_) => return eprintln!("[{label}] o PR está aberto no provedor; nada apagado"),
+        Err(e) => return eprintln!("[{label}] não confirmei que o PR fechou, a varredura limpa depois: {e}"),
+    };
     if host.is_cli() && !running.is_empty() {
         for id in &running {
             let _ = review::cancel(state, id);
@@ -138,7 +148,7 @@ pub async fn closed(host: Host, log: Log, ev: ClosedEvent) {
             tokio::time::sleep(CANCEL_POLL).await;
         }
     }
-    if cleanup::pr_closed(&host, pr_id, ev.state).await {
+    if cleanup::pr_closed(&host, pr_id, now).await {
         log.add(format!("{label}: PR fechado, arquivos apagados"));
     }
 }
@@ -179,6 +189,8 @@ fn admit(conn: &Connection, sched: &Scheduler, ev: &PrEvent, key: &str) -> AppRe
         return Ok(Admission::Skip("PR fora de OPEN"));
     }
     let last = match find_pr(conn, &ev.repo, ev.pr)? {
+        // já conhecido como de fora: nem mexe na rodada da task em andamento
+        Some(id) if external(conn, id)? => return Ok(Admission::Skip("autor de fora do repositório; revise com um clique")),
         Some(id) => last_reviewed_sha(conn, id)?,
         None => None,
     };
@@ -424,15 +436,18 @@ pub async fn run(
         eprintln!("[{label}] evento novo da task {key}; esta rodada para antes do review");
         return;
     }
-    let started = match task::start(host.clone(), pr_ids[0]).await {
+    let started = task::start(host.clone(), pr_ids[0]).await;
+    if cfg.publish
+        && let Err(e) = lock().and_then(|c| publish::mark_pending(&c, &pr_ids, &since))
+    {
+        eprintln!("[{label}] não marquei a publicação, que se perde se o receptor reiniciar: {e}");
+    }
+    let started = match started {
         Ok(t) => t,
         Err(e) => {
             // `task::start` pode ter começado o review deste PR e falhado nos outros repos: esse
-            // review roda até o fim, mas esta rodada não o publica
-            eprintln!(
-                "[{label}] ATENÇÃO: a rodada da task {key} parou com erro: {e}. Se o review deste PR chegou a começar, \
-                 ele termina mas NÃO é publicado no PR (publique à mão com `pr-review-orchestrator publish <run_id>`)"
-            );
+            // review roda até o fim, e a varredura publica
+            eprintln!("[{label}] a rodada da task {key} parou com erro: {e}");
             return;
         }
     };
@@ -479,24 +494,41 @@ pub async fn run(
             eprintln!("[{label}] {} ({}) concluído; publique pela tela do app", r.label, r.id);
             continue;
         }
-        match publish::publish(&state.db, state.secrets.as_ref(), &r.id, Opts::auto(cfg.post_improvements)).await {
-            Ok(p) => {
-                for (seq, why) in &p.failed {
-                    eprintln!("[{label}] {} F{seq} não publicado: {why}", r.label);
-                }
-                eprintln!(
-                    "[{label}] {} ({}): {} publicado(s), {} já estava(m) publicado(s), {} falha(s)",
-                    r.label,
-                    r.id,
-                    p.posted.len(),
-                    p.already.len(),
-                    p.failed.len()
-                );
-            }
-            Err(e) => eprintln!("[{label}] {} ({}) não publicou: {e}", r.label, r.id),
-        }
+        publish_run(&host, &cfg, &r.label, &r.id).await;
     }
     eprintln!("[{label}] rodada da task {key} concluída");
+}
+
+/// Só repete o que o provedor recusou de forma clara (HTTP 4xx). Numa queda de rede ou 5xx o
+/// comentário pode ter sido gravado, e repetir o duplicaria.
+fn may_retry(failed: &[(i64, String)]) -> bool {
+    !failed.is_empty() && failed.iter().all(|(_, why)| why.contains("HTTP 4"))
+}
+
+/// Publica no PR um review concluído e guarda como foi. Uma publicação por vez, como a do botão: duas
+/// juntas leriam a mesma lista de já publicados e repetiriam os comentários.
+pub async fn publish_run(host: &Host, cfg: &Config, label: &str, run_id: &str) {
+    let state = host.state();
+    let _one = state.publish_lock.lock().await;
+    let sent = publish::publish(&state.db, state.secrets.as_ref(), run_id, Opts::auto(cfg.post_improvements)).await;
+    match &sent {
+        Ok(p) => {
+            for (seq, why) in &p.failed {
+                eprintln!("[{label}] F{seq} não publicado: {why}");
+            }
+            let (posted, already, failed) = (p.posted.len(), p.already.len(), p.failed.len());
+            eprintln!("[{label}] {run_id}: {posted} publicado(s), {already} já estava(m) publicado(s), {failed} falha(s)");
+        }
+        Err(e) => eprintln!("[{label}] {run_id} não publicou: {e}; a varredura tenta de novo"),
+    }
+    let noted = state
+        .db
+        .lock()
+        .map_err(|_| AppError::Invalid("banco indisponível".into()))
+        .and_then(|c| publish::note_attempt(&c, run_id, sent.as_ref().is_ok_and(|p| !may_retry(&p.failed))));
+    if let Err(e) = noted {
+        eprintln!("[{label}] não guardei o resultado da publicação de {run_id}: {e}");
+    }
 }
 
 #[cfg(test)]
@@ -519,6 +551,14 @@ mod tests {
             open: true,
             created,
         }
+    }
+
+    #[test]
+    fn so_repete_recusa_clara() {
+        let f = |why: &str| (1, why.to_owned());
+        assert!(!may_retry(&[]));
+        assert!(may_retry(&[f("Bitbucket: HTTP 429 em /x")]));
+        assert!(!may_retry(&[f("HTTP 403"), f("HTTP 502")]), "a 502 pode ter gravado");
     }
 
     #[test]
