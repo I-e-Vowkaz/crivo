@@ -2,6 +2,7 @@
 import { computed, nextTick, ref, useTemplateRef, watch } from "vue";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { errorText } from "../api";
+import SieveScene from "./SieveScene.vue";
 import {
   cancelLogin,
   login,
@@ -48,6 +49,7 @@ async function openPage() {
         Termine de entrar na aba do navegador que acabou de abrir. O Crivo percebe sozinho.
         <button v-if="login?.url" type="button" class="link" @click="openPage">Não abriu? Abrir a página de login</button>
       </p>
+      <SieveScene v-if="!loginError" scene="waiting" />
       <form @submit.prevent="sendCode(code)">
         <label>
           Se o Claude mostrar um código, cole aqui

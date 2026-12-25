@@ -22,6 +22,24 @@ const stageIs = (run: Run, word: string) => run.status === "running" && (run.sta
  * falhou no meio ou o app fechou): a etapa foi interrompida. */
 const live = (run: Run, status: string | null) => (status === "running" && run.status !== "running" ? "interrupted" : status);
 
+/** Etapa → palavra da faixa e frase da peneira. O pedido de mudanças vem antes: a etapa dele também diz "validando". */
+const SCENES: [part: string, word: string, text: string][] = [
+  ["pedido de mudanças", "検討中", "Sonnet decidindo o que vale pedir no PR..."],
+  ["validando", "確認中", "Conferindo se cada achado existe mesmo na linha..."],
+  ["Haiku procurando", "探索中", "Haiku catando o que dá para melhorar..."],
+  ["nota às melhorias", "採点中", "O juiz está dando nota às melhorias..."],
+  ["Opus auditando", "監査中", "Opus passando os bugs na malha fina..."],
+  ["critérios do card", "照合中", "Conferindo o que o card pediu..."],
+  ["relatando a entrega", "報告中", "Escrevendo o relato da entrega..."],
+];
+
+/** O que a peneira mostra na etapa atual; sem texto, ela usa as próprias mensagens. */
+export function sceneStage(stage: string | null, held: number): { word?: string; text?: string } {
+  const found = SCENES.find(([part]) => stage?.includes(part));
+  if (!found) return {};
+  return { word: found[1], text: held ? `${found[2]} ${held} achado(s) na malha.` : found[2] };
+}
+
 export function pipelineNodes(run: Run): PipeNode[] {
   const bugs = run.findings.filter((f) => f.kind !== "melhoria");
   const improvements = run.findings.filter((f) => f.kind === "melhoria");

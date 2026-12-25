@@ -159,6 +159,8 @@ const sections = computed(() => [{ title: "Para eu revisar", list: toReview.valu
 
 const approvals = (pr: Pr) => pr.reviewers.filter((r) => r.approved).length;
 const repoErrors = computed(() => (syncInfo.value?.repos ?? []).filter((r) => r.error));
+/** Lista vazia de verdade: já sincronizou, sem filtro e sem erro. */
+const resting = computed(() => !!lastSync.value && !term.value && !error.value && !repoErrors.value.length);
 const fetchWarnings = computed(() => (syncInfo.value?.repos ?? []).filter((r) => r.fetch_error));
 
 // a lista relê o banco sozinha: o timer das 10h atualiza com o app aberto
@@ -245,6 +247,7 @@ onUnmounted(() => {
           </label>
         </h2>
         <SieveScene v-if="syncing && !prs.length" scene="loading" />
+        <SieveScene v-else-if="!s.list.length && resting" scene="idle" text="Nenhum PR aberto. A peneira tirou um cochilo." />
         <p v-else-if="!s.list.length" class="muted small">{{ term ? "Nenhum PR encontrado." : "Nenhum PR aberto." }}</p>
         <table v-else>
           <tbody>

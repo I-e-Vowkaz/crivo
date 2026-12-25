@@ -10,6 +10,7 @@ import PipelineView from "./PipelineView.vue";
 import PrDiff from "./PrDiff.vue";
 import SieveScene from "./SieveScene.vue";
 import StepLog from "./StepLog.vue";
+import { sceneStage } from "../pipeline";
 import { panelWide, togglePanelWide } from "../panelWide";
 import { api, errorText, events, formatDate, type ChatMessage, type CriterionStatus, type Finding, type FixComment, type Pr, type Run } from "../api";
 
@@ -156,8 +157,13 @@ const scene = computed(() => {
   if (main.value.length) return "rejected";
   return r.audit_status === "completed" || r.audit_status === "not_needed" ? "approved" : null;
 });
-const sceneText = computed(() =>
-  scene.value === "rejected" ? `Ficou na peneira: ${main.value.length} achado(s) para olhar.` : undefined,
+/** Etapa e achados reais da execução, para a peneira não sortear. */
+const sceneNow = computed(() =>
+  scene.value === "rejected"
+    ? { text: `Ficou na peneira: ${main.value.length} achado(s) para olhar.` }
+    : scene.value === "reviewing"
+      ? sceneStage(run.value?.stage ?? null, main.value.length)
+      : {},
 );
 
 /** Falsos positivos do Opus: ficam na lista, riscados e com o carimbo, em vez de sumir. */
@@ -435,7 +441,7 @@ watch(() => props.runId, load);
         <p v-if="run.error" class="msg error">{{ run.error }}</p>
         <p v-if="postNote" class="msg ok">{{ postNote }}</p>
         <p v-if="run.warning" class="msg warn">Aviso: {{ run.warning }}</p>
-        <SieveScene v-if="scene" :scene="scene" :text="sceneText" />
+        <SieveScene v-if="scene" :scene="scene" :held="main.length" v-bind="sceneNow" />
         <PipelineView :run="run" />
         <StepLog v-if="run.status === 'running'" :run="run" />
 

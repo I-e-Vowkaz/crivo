@@ -1,7 +1,7 @@
 /** Mostra quadros da peneira no terminal: `npm run art [cena]`; `--play` anima. */
-import { FPS, frame, message, text, type Scene } from "../src/art.ts";
+import { FPS, frame, message, messages, text, type Scene } from "../src/art.ts";
 
-const scenes: Scene[] = ["loading", "reviewing", "approved", "rejected"];
+const scenes: Scene[] = Object.keys(messages) as Scene[];
 const args = process.argv.slice(2);
 const chosen = scenes.filter((s) => !args.some((a) => scenes.includes(a as Scene)) || args.includes(s));
 const show = (s: Scene, t: number) => {

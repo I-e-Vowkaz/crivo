@@ -6,6 +6,7 @@ import { marked } from "marked";
 import DOMPurify from "dompurify";
 import { api, errorText, events, formatDate, type FixComment, type FixSession, type Pr } from "../api";
 import DiffView from "./DiffView.vue";
+import SieveScene from "./SieveScene.vue";
 import { panelWide, togglePanelWide } from "../panelWide";
 
 /** Meus PRs (`pr`: comentários dos revisores) ou Minhas branches (`branch`: achados do review). */
@@ -71,6 +72,12 @@ const resolved = (c: FixComment) => c.status === "applied" || c.status === "nao_
 /** Não analisado ('new') não bloqueia o commit: o usuário escolhe quais comentários tratar. */
 const unresolved = computed(() => comments.value.filter((c) => !resolved(c) && c.status !== "new"));
 const notAnalyzed = computed(() => comments.value.filter((c) => c.status === "new"));
+/** Conserto só com um item em análise (buscar comentários não conta); erro nunca ganha arte. */
+const scene = computed(() => {
+  if (!fix.value || fix.value.error || error.value) return null;
+  if (fix.value.status === "pushed") return "delivered";
+  return comments.value.some((c) => c.status === "analyzing") ? "fixing" : null;
+});
 const analyzing = ref(false);
 
 async function analyzeItems(ids: number[]) {
@@ -465,6 +472,8 @@ onUnmounted(() => {
           </div>
         </div>
         <p v-if="fix.error" class="msg error">{{ fix.error }}</p>
+        <!-- v-if da aba: escondido, o canvas não tem tamanho e a animação rodaria à toa -->
+        <SieveScene v-if="scene && view === 'list'" :scene="scene" />
         <p v-if="fix.status === 'pushed' && isPr" class="msg ok">
           Enviado para origin/{{ branchName }} em {{ formatDate(fix.pushed_at) }}:
           <code>{{ fix.commit_sha?.slice(0, 10) }}</code> {{ fix.commit_subject }}. O seu clone local continua no commit

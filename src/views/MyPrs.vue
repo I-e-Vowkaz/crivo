@@ -3,6 +3,7 @@ import { computed, onMounted, onUnmounted, ref } from "vue";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { api, cardUrl, errorText, events, formatDate, type FixSummary, type Pr, type SyncResult } from "../api";
 import FixPanel from "./FixPanel.vue";
+import SieveScene from "./SieveScene.vue";
 
 const prs = ref<Pr[]>([]);
 const lastSync = ref<string | null>(null);
@@ -39,6 +40,8 @@ async function sync() {
 const mine = computed(() => prs.value.filter((p) => p.category !== "review_requested"));
 const open = computed(() => mine.value.find((p) => p.id === openId.value) ?? null);
 const repoErrors = computed(() => (syncInfo.value?.repos ?? []).filter((r) => r.error));
+/** Lista vazia de verdade: já sincronizou e sem erro. */
+const resting = computed(() => !!lastSync.value && !error.value && !repoErrors.value.length);
 
 const fixLabel: Record<FixSummary["status"], string> = {
   analyzing: "analisando",
@@ -86,7 +89,9 @@ onUnmounted(() => {
         <h2 class="section-head">
           <span>Meus PRs <span class="muted">({{ mine.length }})</span></span>
         </h2>
-        <p v-if="!mine.length" class="muted small">Nenhum PR aberto.</p>
+        <SieveScene v-if="syncing && !prs.length" scene="loading" />
+        <SieveScene v-else-if="!mine.length && resting" scene="idle" text="Nenhum PR aberto. A peneira tirou um cochilo." />
+        <p v-else-if="!mine.length" class="muted small">Nenhum PR aberto.</p>
         <table v-else>
           <tbody>
             <tr
