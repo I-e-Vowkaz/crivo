@@ -54,6 +54,16 @@ pub(crate) fn assets() -> PathBuf {
 pub(crate) const READ_ONLY_TOOLS: &str = "Read Grep Glob Agent Bash(git diff *) Bash(git log *) Bash(git show *) Bash(git blame *) \
 Bash(git merge-tree *) Bash(git rev-list *) Bash(git rev-parse *) Bash(git ls-files *) Bash(grep *) \
 Bash(rg *) Bash(ls *) Bash(cat *) Bash(head *) Bash(tail *) Bash(wc *) Bash(find *) Bash(sed -n *)";
+/// Só para quem roda com o `guard-bash.py` (`worker_config(_, true)`): é ele que confere a pasta e o
+/// subcomando. Sem isto o revisor, que usa `git -C <worktree>`, não lê o diff.
+const GUARDED_GIT: &str = " Bash(git -C *) Bash(git merge-base *) Bash(git ls-tree *)";
+
+/// Ferramentas de leitura das etapas que rodam com o `guard-bash.py`.
+pub(crate) fn guarded_tools(subagents: bool) -> String {
+    let tools = if subagents { READ_ONLY_TOOLS.to_owned() } else { READ_ONLY_TOOLS.replace("Agent ", "") };
+    tools + GUARDED_GIT
+}
+
 const REVIEW_TIMEOUT: Duration = Duration::from_secs(45 * 60);
 const AUDIT_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const QUALITY_TIMEOUT: Duration = Duration::from_secs(15 * 60);
@@ -803,10 +813,20 @@ fn claude_project_dir(cwd: &Path) -> String {
 pub(crate) fn path_env(state: &AppState, run_dir: &Path, repo: &Path, cwd: &Path) -> Vec<(String, String)> {
     let session = claude_config_paths().0.join("projects").join(claude_project_dir(cwd));
     let data = state.db_path.parent().map(Path::to_path_buf).unwrap_or_default();
-    vec![
+    let mut env = vec![
         (PATH_ROOTS_ENV.to_owned(), json!([run_dir, repo, session]).to_string()),
         (PATH_DENY_ENV.to_owned(), json!([data]).to_string()),
-    ]
+    ];
+    env.extend(no_bare_repo());
+    env
+}
+
+/// O PR pode trazer uma pasta que finge ser um repositório, com configuração que executa comandos:
+/// o git dos agentes não a aceita.
+pub(crate) fn no_bare_repo() -> impl Iterator<Item = (String, String)> {
+    [("GIT_CONFIG_COUNT", "1"), ("GIT_CONFIG_KEY_0", "safe.bareRepository"), ("GIT_CONFIG_VALUE_0", "explicit")]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
 }
 
 /// Ferramentas de leitura que o `guard-paths.py` confere.
@@ -962,7 +982,7 @@ async fn pipeline(ctx: &Ctx, pr: &PrForReview, repo: &Path, wt: &Path, key: Opti
     // ---- review (Sonnet, skill em modo orquestrado) ----
     ctx.stage("Sonnet revisando (skill /review-branch + branch-reviewer)");
     let schema = std::fs::read_to_string(assets().join("schemas/review-findings.json"))?;
-    let mut allowed = READ_ONLY_TOOLS.to_owned();
+    let mut allowed = guarded_tools(true);
     if key.is_some() {
         allowed.push_str(" ToolSearch mcp__atlassian__getJiraIssue");
     }
@@ -1038,6 +1058,9 @@ async fn pipeline(ctx: &Ctx, pr: &PrForReview, repo: &Path, wt: &Path, key: Opti
     }
 
     let mut findings: Vec<Value> = so.get("findings").and_then(Value::as_array).cloned().unwrap_or_default();
+    if let Some(why) = unread(&so) {
+        return Err(AppError::Invalid(format!("o revisor não conseguiu ler o código do PR: {why}")));
+    }
 
     // ---- melhorias técnicas (Haiku), depois dos bugs para não repetir o que o Sonnet achou ----
     let changed = git::run(wt, &["diff", "--name-only", &format!("{base}...{src}")]).await.unwrap_or_default();
@@ -1111,6 +1134,15 @@ async fn pipeline(ctx: &Ctx, pr: &PrForReview, repo: &Path, wt: &Path, key: Opti
         save_cost(ctx, cost)?;
     }
     Ok(())
+}
+
+/// Motivo do revisor que terminou com `erro` e sem achados: não é um PR limpo, é um review que não houve.
+fn unread(so: &Value) -> Option<String> {
+    if so["findings"].as_array().is_some_and(|f| !f.is_empty()) {
+        return None;
+    }
+    let p = so["projects"].as_array()?.iter().find(|p| p["status"] == "erro")?;
+    Some(p["note"].as_str().filter(|n| !n.trim().is_empty()).unwrap_or("sem motivo informado; veja o log").to_owned())
 }
 
 /// Pasta dos worktrees dos repositórios relacionados, dentro da pasta da execução.
@@ -1226,7 +1258,7 @@ async fn improvements(
         "--model".into(), "haiku".into(), "--effort".into(), "medium".into(),
         "--json-schema".into(), std::fs::read_to_string(assets().join("schemas/code-improvements.json"))?,
         "--add-dir".into(), ctx.run_dir.display().to_string(),
-        "--allowedTools".into(), READ_ONLY_TOOLS.replace("Agent ", ""),
+        "--allowedTools".into(), guarded_tools(false),
         "--disallowedTools".into(), "Edit Write NotebookEdit WebFetch WebSearch Agent mcp__atlassian__* mcp__claude-in-chrome__*".into(),
         "--max-turns".into(), "40".into(), "--max-budget-usd".into(), "1.5".into(),
     ];
@@ -1380,7 +1412,7 @@ async fn judge_improvements(ctx: &Ctx, wt: &Path, src: &str, base: &str, convent
         "--model".into(), "sonnet".into(), "--effort".into(), "low".into(),
         "--json-schema".into(), std::fs::read_to_string(assets().join("schemas/complexity-judgments.json"))?,
         "--add-dir".into(), ctx.run_dir.display().to_string(),
-        "--allowedTools".into(), READ_ONLY_TOOLS.replace("Agent ", ""),
+        "--allowedTools".into(), guarded_tools(false),
         "--disallowedTools".into(), "Edit Write NotebookEdit WebFetch WebSearch Agent mcp__atlassian__* mcp__claude-in-chrome__*".into(),
         "--max-turns".into(), "30".into(), "--max-budget-usd".into(), "1".into(),
     ];
@@ -1471,7 +1503,7 @@ async fn audit(
     let audit_input = ctx.run_dir.join("audit-input.json");
     std::fs::write(&audit_input, serde_json::to_vec_pretty(&to_audit)?)?;
     // o CARD_FILE só tem os dados do PR; o texto do card vem pelo MCP (só leitura), como no Sonnet
-    let mut allowed = READ_ONLY_TOOLS.replace("Agent ", "");
+    let mut allowed = guarded_tools(false);
     if card_key.is_some() {
         allowed.push_str(" ToolSearch mcp__atlassian__getJiraIssue");
     }
@@ -1638,7 +1670,7 @@ async fn request_changes(ctx: &Ctx, wt: &Path, src: &str, base: &str, card_path:
         "--model".into(), "sonnet".into(), "--effort".into(), "medium".into(),
         "--json-schema".into(), std::fs::read_to_string(assets().join("schemas/request-changes.json"))?,
         "--add-dir".into(), ctx.run_dir.display().to_string(),
-        "--allowedTools".into(), READ_ONLY_TOOLS.replace("Agent ", ""),
+        "--allowedTools".into(), guarded_tools(false),
         "--disallowedTools".into(), "Edit Write NotebookEdit WebFetch WebSearch Agent mcp__atlassian__* mcp__claude-in-chrome__*".into(),
         "--max-turns".into(), "40".into(), "--max-budget-usd".into(), "2".into(),
     ];
@@ -2448,5 +2480,20 @@ mod tests {
         assert_eq!(f[2]["reject_reason"], "arquivo não existe no commit do PR");
         assert_eq!(f[2]["id"], "F3");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn revisor_que_nao_leu_o_diff_nao_vira_pr_limpo() {
+        let out = |status: &str, findings: Value| json!({"findings": findings, "projects": [{"status": status, "note": "git negado"}]});
+        assert_eq!(unread(&out("erro", json!([]))).as_deref(), Some("git negado"));
+        assert!(unread(&out("ok", json!([]))).is_none());
+        assert!(unread(&out("erro", json!([{"id": "F1"}]))).is_none(), "achou algo: o review vale");
+    }
+
+    #[test]
+    fn git_com_pasta_so_para_quem_tem_o_guard_bash() {
+        assert!(guarded_tools(true).contains("Agent") && !guarded_tools(false).contains("Agent"));
+        assert!(guarded_tools(false).contains("Bash(git -C *)"));
+        assert!(!READ_ONLY_TOOLS.contains("git -C"), "a conversa do painel não passa pelo guard-bash");
     }
 }

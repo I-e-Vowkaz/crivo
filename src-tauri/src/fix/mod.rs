@@ -1142,7 +1142,7 @@ fn release(host: &Host, fix_id: &str, t: &Target, repo: &Path) {
 
 fn analyzer_opts(run_dir: &Path, schema: &str, jira: bool) -> AppResult<Vec<String>> {
     let related = related_dir(run_dir);
-    let mut allowed = review::READ_ONLY_TOOLS.replace("Agent ", "");
+    let mut allowed = review::guarded_tools(false);
     if jira { allowed.push_str(" ToolSearch mcp__atlassian__getJiraIssue"); }
     let mut opts: Vec<String> = vec![
         "--agent".into(), "comment-fixer".into(), "--agents".into(), review::agents_json(&["comment-fixer"])?,
@@ -2213,5 +2213,6 @@ mod tests {
         let get = |k: &str| env.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str()).unwrap_or("");
         assert!(get("CRIVO_PATH_ROOTS").contains("/dados/fixes/f1") && get("CRIVO_PATH_ROOTS").contains("/clones/app"));
         assert_eq!(get("CRIVO_PATH_DENY"), r#"["/dados"]"#);
+        assert_eq!(get("GIT_CONFIG_KEY_0"), "safe.bareRepository");
     }
 }

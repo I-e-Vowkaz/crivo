@@ -13,7 +13,7 @@ use serde_json::Value;
 use super::card_check::{self, Ref, findings_input, line_count, retain_refs};
 use super::claude::{self, Spec, Status};
 use super::{
-    Ctx, READ_ONLY_TOOLS, agents_json, assets, cache_5m, card_read_hint, jira_site, publish, worker_config,
+    Ctx, guarded_tools, agents_json, assets, cache_5m, card_read_hint, jira_site, publish, worker_config,
     writing_style_opts,
 };
 use crate::commands::FindingView;
@@ -116,7 +116,7 @@ pub(super) async fn run(
     ctx.stage(label);
     let input = ctx.run_dir.join("delivery-input.json");
     std::fs::write(&input, serde_json::to_vec_pretty(&findings_input(ctx, findings)?)?)?;
-    let mut allowed = READ_ONLY_TOOLS.replace("Agent ", "");
+    let mut allowed = guarded_tools(false);
     if card_key.is_some() {
         allowed.push_str(" ToolSearch mcp__atlassian__getJiraIssue");
     }

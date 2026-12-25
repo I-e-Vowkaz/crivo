@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::claude::{self, Spec, Status};
-use super::{agents_json, assets, cache_5m, card_read_hint, git, jira_site, worker_config, writing_style_opts, Ctx, READ_ONLY_TOOLS};
+use super::{agents_json, assets, cache_5m, card_read_hint, git, jira_site, worker_config, writing_style_opts, Ctx, guarded_tools};
 use crate::error::{AppError, AppResult};
 
 pub const FILE: &str = "card-check.json";
@@ -80,7 +80,7 @@ pub(super) async fn run(
         "--model".into(), "sonnet".into(), "--effort".into(), "medium".into(),
         "--json-schema".into(), std::fs::read_to_string(assets().join("schemas/card-check.json"))?,
         "--add-dir".into(), ctx.run_dir.display().to_string(),
-        "--allowedTools".into(), format!("{} ToolSearch mcp__atlassian__getJiraIssue", READ_ONLY_TOOLS.replace("Agent ", "")),
+        "--allowedTools".into(), format!("{} ToolSearch mcp__atlassian__getJiraIssue", guarded_tools(false)),
         "--disallowedTools".into(), "Edit Write NotebookEdit WebFetch WebSearch Agent mcp__claude-in-chrome__*".into(),
         "--max-turns".into(), "40".into(), "--max-budget-usd".into(), "1.5".into(),
     ];

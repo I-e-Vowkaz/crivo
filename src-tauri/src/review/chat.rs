@@ -417,10 +417,11 @@ fn chat_cli(info: &RunInfo, wt: &Path, rel: &[Related], untrusted: bool, data_di
         .map(|p| p.display().to_string())
         .collect();
     let deny: Vec<String> = data_dir.map(|d| d.display().to_string()).into_iter().collect();
-    let env = vec![
+    let mut env = vec![
         (super::PATH_ROOTS_ENV.to_owned(), serde_json::json!(roots).to_string()),
         (super::PATH_DENY_ENV.to_owned(), serde_json::json!(deny).to_string()),
     ];
+    env.extend(super::no_bare_repo());
     (opts, env)
 }
 

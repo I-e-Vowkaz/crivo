@@ -177,7 +177,7 @@ A sessão é executada com `--json-schema`. Sua resposta final é o objeto pedid
 - `confidence` (`confirmed` | `plausible`);
 - `markdown`: o bloco do achado **exatamente** no formato que o `branch-reviewer` devolveu.
 
-Preencha também `status` por projeto (`ok`, `sem_card`, `sem_alteracoes` ou `erro`) e `conflicts`. Se não houver achados, `findings` fica vazio.
+Preencha também `status` por projeto (`ok`, `sem_card`, `sem_alteracoes` ou `erro`) e `conflicts`. Se o diff do PR não pôde ser lido, o status é `erro`, com o motivo em `note`: nunca `ok`. Se não houver achados, `findings` fica vazio.
 
 ### Card pelo MCP (`card_key`)
 
