@@ -24,6 +24,7 @@ App desktop em Tauri 2, com backend em Rust e interface em Vue 3. A interface e 
 - Minhas branches: o mesmo review e a mesma correção para branches locais, ainda sem PR.
 - Gatilhos: sobe e para os serviços do dia a dia (scripts npm ou comandos shell), como as run configurations de uma IDE.
 - Uso: custo médio por review e por agente.
+- Roadmap: o que já saiu e o que vem no Crivo, com um botão para pedir algo pelas issues do GitHub.
 
 ## Requisitos
 

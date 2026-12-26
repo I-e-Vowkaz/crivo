@@ -52,6 +52,7 @@ Não use Docker para desenvolver. O `packaging/deb` já existia e é opcional.
 - `src-tauri/src/webhook/`: `server` (HTTP e assinatura), `event`, `receiver` (o laço, igual no app e no `serve`), `sweep` (a varredura de 15 em 15 min), `review_job`, `comment_job`, `control` (liga e desliga pela tela)
 - `src-tauri/src/claude_login.rs`: login do Claude Code pela tela (`claude auth login`, link e código); o token nunca passa pelo app
 - `src-tauri/src/fix/`: correção de comentários, a única parte que grava código
+- `src-tauri/src/roadmap.rs`: a aba Roadmap, lida das issues públicas do Crivo sem token. `roadmap` aceita um pedido, `agora` marca o que está em andamento, e fechar como concluída leva a "Já saiu"
 - `src-tauri/src/cli/`: um arquivo por comando do terminal
 - `claude/`: agentes, schemas, hooks e skills que vão no pacote
 - `src/`: interface; `art.ts` é a peneira e `views/SieveScene.vue` a mostra

@@ -14,6 +14,7 @@ mod hosting;
 mod proc;
 mod rc;
 mod review;
+mod roadmap;
 mod secrets;
 mod triggers;
 mod webhook;
@@ -304,6 +305,7 @@ pub fn run() {
             commands::review_start_branch,
             commands::review_start_branch_task,
             commands::usage_get,
+            commands::roadmap_get,
             commands::triggers_list,
             commands::trigger_save,
             commands::trigger_delete,

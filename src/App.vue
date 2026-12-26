@@ -6,11 +6,12 @@ import ClaudeLogin from "./views/ClaudeLogin.vue";
 import MyBranches from "./views/MyBranches.vue";
 import MyPrs from "./views/MyPrs.vue";
 import PrList from "./views/PrList.vue";
+import Roadmap from "./views/Roadmap.vue";
 import Settings from "./views/Settings.vue";
 import Triggers from "./views/Triggers.vue";
 import Usage from "./views/Usage.vue";
 
-const tab = ref<"prs" | "mine" | "branches" | "triggers" | "usage" | "settings">("prs");
+const tab = ref<"prs" | "mine" | "branches" | "triggers" | "usage" | "roadmap" | "settings">("prs");
 
 // ---- limite de uso do Claude (aviso global) ----
 const limit = ref<LimitState | null>(null);
@@ -89,6 +90,7 @@ onUnmounted(() => {
         Gatilhos <span v-if="running" class="tab-count">{{ running }}</span>
       </button>
       <button :class="['tab', { active: tab === 'usage' }]" @click="tab = 'usage'">Uso</button>
+      <button :class="['tab', { active: tab === 'roadmap' }]" @click="tab = 'roadmap'">Roadmap</button>
       <button :class="['tab', { active: tab === 'settings' }]" @click="tab = 'settings'">Configurações</button>
     </nav>
   </header>
@@ -117,6 +119,7 @@ onUnmounted(() => {
     <MyBranches v-else-if="tab === 'branches'" />
     <Triggers v-else-if="tab === 'triggers'" />
     <div v-else-if="tab === 'usage'" class="narrow wide"><Usage /></div>
+    <div v-else-if="tab === 'roadmap'" class="narrow"><Roadmap /></div>
     <div v-else class="narrow"><Settings /></div>
   </main>
 </template>

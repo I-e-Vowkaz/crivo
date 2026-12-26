@@ -348,6 +348,18 @@ export interface Usage {
   recent: { id: string; started_at: string; cost_usd: number; label: string }[];
 }
 
+export interface RoadmapItem {
+  number: number;
+  title: string;
+  url: string;
+}
+
+export interface Roadmap {
+  now: RoadmapItem[];
+  next: RoadmapItem[];
+  done: RoadmapItem[];
+}
+
 export interface CheckoutResult {
   repo: string;
   branch: string;
@@ -468,6 +480,7 @@ export const api = {
   syncPrs: () => invoke<SyncResult>("sync_prs"),
   listPrs: () => invoke<PrList>("list_prs"),
   usageGet: () => invoke<Usage>("usage_get"),
+  roadmapGet: () => invoke<Roadmap>("roadmap_get"),
   triggersList: () => invoke<TriggerView[]>("triggers_list"),
   triggerSave: (trigger: Trigger) => invoke<Trigger>("trigger_save", { trigger }),
   triggerDelete: (id: string) => invoke<void>("trigger_delete", { id }),
