@@ -184,7 +184,12 @@ try {
   chrome.kill();
   await new Promise((ok) => (chrome.exitCode !== null ? ok() : chrome.on("exit", ok)));
   server.close();
-  rmSync(profile, { recursive: true, force: true, maxRetries: 5 });
+  try {
+    rmSync(profile, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+  } catch (e) {
+    // um processo do Chrome ainda pode gravar no perfil: sobra de /tmp não reprova as telas
+    console.warn(`aviso: não apaguei ${profile}: ${e.message}`);
+  }
 }
 console.log(`\n${fails ? `${fails} falha(s)` : "tudo certo"}`);
 process.exit(fails ? 1 : 0);
