@@ -499,6 +499,12 @@ pub fn usage_get(state: State<'_, AppState>) -> AppResult<review::usage::Usage> 
     review::usage::usage(&*state.conn()?)
 }
 
+/// O que já saiu e o que vem no Crivo (aba Roadmap).
+#[tauri::command]
+pub async fn roadmap_get() -> AppResult<crate::roadmap::Roadmap> {
+    crate::roadmap::load().await
+}
+
 // ---------------- Review ----------------
 
 #[tauri::command]

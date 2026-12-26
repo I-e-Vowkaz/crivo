@@ -1,0 +1,21 @@
+name: Pedido para o roadmap
+description: Peça algo novo no Crivo
+labels: [pedido]
+body:
+  - type: markdown
+    attributes:
+      value: Esta issue é pública. Não inclua dados da sua empresa, credenciais nem código privado.
+  - type: textarea
+    id: pedido
+    attributes:
+      label: O que você quer?
+      description: Resuma o pedido no título, porque é ele que aparece no roadmap do app.
+    validations:
+      required: true
+  - type: textarea
+    id: motivo
+    attributes:
+      label: Para quê?
+      description: O que você faz hoje sem isso e o que mudaria.
+    validations:
+      required: true

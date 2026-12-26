@@ -46,6 +46,11 @@ function backend() {
     diff_files: () => ({ files: [], base_sha: "a", head_sha: "b", commits_after: 0 }),
     triggers_list: () => [], node_runtimes: () => [], trigger_scripts: () => [],
     usage_get: () => ({ runs_completed: 0, cost_avg: 0, cost_min: 0, cost_max: 0, cost_total: 0, agents: [], recent: [] }),
+    roadmap_get: () => {
+      if (window.offline) throw "GitHub: sem rede";
+      return { now: [], next: [{ number: 20, title: "<b>Pedido aceito</b>", url: "https://github.com/I-e-Vowkaz/crivo/issues/20" }],
+        done: [{ number: 7, title: "Suporte a GitHub", url: "https://github.com/I-e-Vowkaz/crivo/issues/7" }] };
+    },
     setting_get: async (a) => { await window.hold; return store[a.key] ?? null; },
     setting_set: (a) => { store[a.key] = a.value; },
     app_info: () => ({ version: "0", db_path: "/x", schema_version: 17, schema_latest: 17, keyring_error: null }),
@@ -176,6 +181,21 @@ try {
   await click("Salvar repositórios");
   check("salvar mantém o que estava gravado", JSON.stringify((await called("setting_set")).at(-1)) === '{"key":"github.repos","value":["acme/site"]}', await called("setting_set"));
   await shot("configuracoes");
+
+  await click("Roadmap");
+  const roadmap = await text();
+  check("roadmap mostra os três grupos e o título como texto",
+    ["Agora", "Nada em andamento", "Depois", "<b>Pedido aceito</b>", "Já saiu", "Suporte a GitHub"].every((t) => roadmap.includes(t)), roadmap);
+  await shot("roadmap");
+  await click("Pedir algo");
+  check("Pedir algo abre o formulário no navegador", (await called("plugin:opener|open_url")).at(-1).url.endsWith("/issues/new?template=pedido.yml"));
+  await js("window.offline = true");
+  await click("Recarregar");
+  const offline = await text();
+  check("roadmap sem rede mostra o erro e mantém a lista", ["sem rede", "Suporte a GitHub"].every((t) => offline.includes(t)));
+  await js("window.offline = false");
+  await click("Recarregar");
+  check("recarregar tira o erro", !(await text()).includes("sem rede"));
 
   for (const t of ["Gatilhos", "Uso", "Para eu revisar"]) await click(t);
   check("nenhum erro no console", !problems.length, problems);
