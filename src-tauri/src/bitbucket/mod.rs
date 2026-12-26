@@ -40,7 +40,7 @@ pub async fn validate(client: &Client, workspace: &str) -> AppResult<Account> {
     let Some(scopes) = scopes::parse(header) else {
         return Err(AppError::Invalid(
             "o Bitbucket não informou os escopos deste token (header X-Oauth-Scopes), então não dá para \
-             validar suas permissões. Crie um API token com escopos: read:pullrequest, read:repository e read:user"
+             garantir que ele não tem permissões demais. Crie um API token com escopos: read:pullrequest, read:repository e read:user (e write:pullrequest, se quiser publicar comentários no PR)"
                 .into(),
         ));
     };
@@ -64,18 +64,53 @@ pub async fn validate(client: &Client, workspace: &str) -> AppResult<Account> {
     })
 }
 
+/// Repositório do workspace, para a tela de configuração escolher os monitorados.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct RepoInfo {
+    pub slug: String,
+    pub name: String,
+    #[serde(default)]
+    pub updated_on: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RepoPage {
+    #[serde(default)]
+    values: Vec<RepoInfo>,
+    next: Option<String>,
+}
+
+/// Todos os repositórios que o token enxerga no workspace, do mais recente para o mais antigo.
+pub async fn list_repos(client: &Client, workspace: &str) -> AppResult<Vec<RepoInfo>> {
+    let mut out = Vec::new();
+    let mut page: RepoPage = client
+        .get_json(
+            &format!("/repositories/{workspace}"),
+            &[("pagelen", "100"), ("sort", "-updated_on"), ("fields", "next,values.slug,values.name,values.updated_on")],
+        )
+        .await
+        .map_err(|e| AppError::Invalid(format!("não consegui listar os repositórios de {workspace:?}: {e}")))?
+        .body;
+    loop {
+        out.append(&mut page.values);
+        let Some(next) = page.next.take() else { break };
+        page = client.get_json(&next, &[]).await?.body;
+    }
+    Ok(out)
+}
+
 fn scope_error(c: &ScopeCheck) -> String {
     let mut parts = Vec::new();
     if !c.forbidden.is_empty() {
         parts.push(format!(
-            "o token tem permissões não usadas pelo app ({})",
+            "o token tem permissões além das que o app usa ({}); o app só aceita leitura e write:pullrequest (comentar no PR)",
             c.forbidden.join(", ")
         ));
     }
     if !c.missing.is_empty() {
         parts.push(format!("faltam os escopos {}", c.missing.join(", ")));
     }
-    format!("{}. Crie um token só de leitura, com read:pullrequest, read:repository e read:user", parts.join("; "))
+    format!("{}. Crie um API token só com read:pullrequest, read:repository e read:user (mais write:pullrequest para comentar no PR)", parts.join("; "))
 }
 
 /// Email e workspace salvos nas configurações; erro claro se faltarem.
@@ -136,16 +171,16 @@ mod tests {
     use super::client::testserver::{Canned, ok, start};
     use super::*;
 
-    #[test]
-    fn erro_de_escopo_pede_so_leitura() {
-        let c = scopes::check(&["read:pullrequest", "read:repository", "read:user", "write:pullrequest:bitbucket"].map(String::from));
-        let msg = scope_error(&c);
-        assert!(msg.contains("write:pullrequest:bitbucket"), "{msg}");
-        assert!(msg.ends_with("Crie um token só de leitura, com read:pullrequest, read:repository e read:user"), "{msg}");
-        assert!(!msg.contains("opcional"), "{msg}");
-    }
     use crate::secrets::{self, MemoryStore, SecretKind};
     use serde_json::json;
+
+    #[test]
+    fn erro_de_escopo_diz_o_que_sobra_e_o_que_criar() {
+        let scopes = ["read:pullrequest", "read:repository", "read:user", "write:repository:bitbucket"];
+        let msg = scope_error(&scopes::check(&scopes.map(String::from)));
+        assert!(msg.contains("write:repository:bitbucket"), "{msg}");
+        assert!(msg.ends_with("(mais write:pullrequest para comentar no PR)"), "{msg}");
+    }
 
     const USER: &str = r#"{"uuid":"{aa-bb}","display_name":"Fulano","account_id":"123"}"#;
     const READ_SCOPES: &str = "read:repository:bitbucket, read:pullrequest:bitbucket, read:user:bitbucket";
@@ -173,10 +208,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn lista_os_repositorios_do_workspace_com_paginas() {
+        let srv = crate::bitbucket::client::testserver::start_with(|base| {
+            vec![
+                ok(&format!(
+                    r#"{{"values":[{{"slug":"acme-back","name":"Acme Back","updated_on":"2026-12-01"}}],"next":"{base}/repositories/acme?page=2"}}"#
+                )),
+                ok(r#"{"values":[{"slug":"acme-front","name":"Acme Front"}]}"#),
+            ]
+        });
+        let got = list_repos(&client(&srv.base), "acme").await.unwrap();
+        assert_eq!(got.iter().map(|r| r.slug.as_str()).collect::<Vec<_>>(), vec!["acme-back", "acme-front"]);
+        assert_eq!(got[1].updated_on, None);
+        let reqs = srv.requests.lock().unwrap();
+        assert!(reqs[0].contains("sort=-updated_on"), "{}", reqs[0]);
+        assert!(reqs[1].contains("page=2"), "{}", reqs[1]);
+    }
+
+    #[tokio::test]
     async fn token_com_escrita_e_recusado() {
         let srv = start(vec![user_resp(Some(&format!("{READ_SCOPES}, write:repository:bitbucket")))]);
         let err = validate(&client(&srv.base), "acme").await.unwrap_err().to_string();
-        assert!(err.contains("permissões não usadas pelo app (write:repository:bitbucket)"), "{err}");
+        assert!(err.contains("além das que o app usa (write:repository:bitbucket)"), "{err}");
     }
 
     #[tokio::test]

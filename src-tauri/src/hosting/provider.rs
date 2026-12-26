@@ -1,5 +1,5 @@
 //! A factory: `Provider::connect` devolve o cliente autenticado do provedor, e os métodos fazem o
-//! que depende da API (sync, comentários, push, contexto extra). O Bitbucket é só leitura.
+//! que depende da API (sync, comentários, push, contexto extra). O que sai para o PR fica em `outgoing`.
 
 use std::path::Path;
 use std::sync::Mutex;
@@ -7,8 +7,9 @@ use std::sync::Mutex;
 use rusqlite::Connection;
 use serde_json::{Value, json};
 
-use super::{Kind, RepoRef, RepoSync, Thread};
+use super::{Kind, RepoRef, RepoSync, Scope, Thread};
 use crate::bitbucket::{self, client::Client};
+use crate::cleanup::PrState;
 use crate::db;
 use crate::error::{AppError, AppResult};
 use crate::github;
@@ -18,6 +19,14 @@ use crate::secrets::{SecretKind, SecretStore};
 pub struct BitbucketSession {
     pub client: Client,
     pub workspace: String,
+}
+
+impl BitbucketSession {
+    pub(super) async fn is_private(&self, slug: &str) -> bool {
+        let path = format!("/repositories/{}/{slug}", self.workspace);
+        let got = self.client.get_json::<Value>(&path, &[("fields", "is_private")]).await;
+        got.is_ok_and(|r| r.body["is_private"] == true)
+    }
 }
 
 pub struct GithubSession {
@@ -35,7 +44,7 @@ fn lock(db: &Mutex<Connection>) -> AppResult<std::sync::MutexGuard<'_, Connectio
 }
 
 /// Repositórios monitorados do Bitbucket: `bitbucket.repos` (lista ou texto separado por vírgula).
-fn bitbucket_repos(conn: &Connection) -> AppResult<Vec<String>> {
+pub(super) fn bitbucket_repos(conn: &Connection) -> AppResult<Vec<String>> {
     let list: Vec<String> = match db::get_setting(conn, "bitbucket.repos")?.unwrap_or(Value::Null) {
         Value::Array(a) => a.iter().filter_map(|x| x.as_str().map(str::to_owned)).collect(),
         Value::String(s) => s.split(',').map(str::to_owned).collect(),
@@ -101,13 +110,13 @@ impl Provider {
 
     /// Busca os PRs dos repositórios configurados, grava, e atualiza cada clone. Devolve o meu
     /// nome no provedor e o resultado por repositório.
-    pub async fn sync(&self, db: &Mutex<Connection>) -> AppResult<(String, Vec<RepoSync>)> {
+    pub async fn sync(&self, db: &Mutex<Connection>, scope: Scope) -> AppResult<(String, Vec<RepoSync>)> {
         let sync_id: i64 = {
             let conn = lock(db)?;
             conn.execute("INSERT INTO sync_runs (kind, status) VALUES ('full', 'running')", [])?;
             conn.last_insert_rowid()
         };
-        let done = self.sync_repos(db).await;
+        let done = self.sync_repos(db, scope).await;
         let failed: Vec<String> = match &done {
             Ok((_, out)) => out.iter().filter_map(|r| r.error.as_ref().map(|e| format!("{}: {e}", r.slug))).collect(),
             Err(e) => vec![e.to_string()],
@@ -125,7 +134,7 @@ impl Provider {
         done
     }
 
-    async fn sync_repos(&self, db: &Mutex<Connection>) -> AppResult<(String, Vec<RepoSync>)> {
+    async fn sync_repos(&self, db: &Mutex<Connection>, scope: Scope) -> AppResult<(String, Vec<RepoSync>)> {
         let root = review::repos_root(&*lock(db)?)?;
         let mut out = Vec::new();
         let user = match self {
@@ -143,10 +152,13 @@ impl Provider {
                             continue;
                         }
                     };
-                    let fetched = bitbucket::sync::fetch_repo(&s.client, &s.workspace, &slug, &me.uuid).await;
+                    let fetched = bitbucket::sync::fetch_repo_scoped(&s.client, &s.workspace, &slug, &me.uuid, scope).await;
                     let (open, error) = match fetched {
                         Ok(prs) => {
-                            let n = bitbucket::sync::upsert_repo_prs(&mut *lock(db)?, &s.workspace, &slug, &prs)?;
+                            // sem fork, a resposta não muda nada: poupa a chamada; na dúvida, público
+                            let fork = prs.iter().any(|(pr, _)| bitbucket::sync::from_fork(pr, &s.workspace, &slug));
+                            let private = fork && s.is_private(&slug).await;
+                            let n = bitbucket::sync::upsert_repo_prs(&mut *lock(db)?, &s.workspace, &slug, &prs, private)?;
                             (n, None)
                         }
                         Err(e) => (0, Some(e.to_string())),
@@ -161,7 +173,7 @@ impl Provider {
                 let repos = github::configured_repos(db::get_setting(&*lock(db)?, "github.repos")?)?;
                 for (owner, name) in repos {
                     let (open, error) = match s.api.pulls(&owner, &name).await {
-                        Ok(pulls) => match github::sync_repo(db, &s.api, &me, &owner, &name, pulls).await {
+                        Ok(pulls) => match github::sync_repo(db, &s.api, &me, &owner, &name, pulls, scope).await {
                             Ok(n) => (n, None),
                             Err(e) => (0, Some(e.to_string())),
                         },
@@ -174,6 +186,26 @@ impl Provider {
             }
         };
         Ok((user, out))
+    }
+
+    /// Situação do PR no provedor agora.
+    pub async fn pr_state(&self, repo: &RepoRef, number: i64) -> AppResult<PrState> {
+        let (owner, slug) = (&repo.owner, &repo.slug);
+        let v: Value = match self {
+            Provider::Bitbucket(s) => {
+                let path = format!("/repositories/{owner}/{slug}/pullrequests/{number}");
+                s.client.get_json(&path, &[("fields", "state")]).await?.body
+            }
+            Provider::Github(s) => s.api.get(&format!("/repos/{owner}/{slug}/pulls/{number}")).await?,
+        };
+        match v["state"].as_str() {
+            Some("OPEN" | "open") => Ok(PrState::Open),
+            Some("MERGED") => Ok(PrState::Merged),
+            Some("DECLINED" | "SUPERSEDED") => Ok(PrState::Declined),
+            Some("closed") if v["merged"] == true => Ok(PrState::Merged),
+            Some("closed") => Ok(PrState::Declined),
+            other => Err(AppError::Invalid(format!("situação do PR desconhecida: {other:?}"))),
+        }
     }
 
     /// Comentários abertos de outras pessoas no PR; `me` é o de `hosting::me`.
@@ -193,8 +225,8 @@ impl Provider {
         }
     }
 
-    /// Publica um review com os achados no PR e devolve o ID e o link dele. Só no GitHub: o Crivo
-    /// não escreve no Bitbucket. Se um review meu com o mesmo `marker` já existe (publicação
+    /// Cria um review no PR do GitHub e devolve o ID e o link dele (`post_findings` e o pedido de
+    /// mudanças do `rc`). O Bitbucket não tem review com vários comentários. Se um review meu com o mesmo `marker` já existe (publicação
     /// repetida depois de uma falha), devolve esse em vez de criar outro.
     #[allow(clippy::too_many_arguments)]
     pub async fn publish(
@@ -208,7 +240,7 @@ impl Provider {
         request_changes: bool,
     ) -> AppResult<(String, Option<String>)> {
         let Provider::Github(s) = self else {
-            return Err(AppError::Invalid("o Crivo não escreve no Bitbucket".into()));
+            return Err(AppError::Invalid("o Bitbucket não tem review com vários comentários".into()));
         };
         let (owner, name) = (&repo.owner, &repo.slug);
         let current: Value = s.api.get(&format!("/repos/{owner}/{name}/pulls/{number}")).await?;
@@ -325,7 +357,7 @@ mod tests {
         }
         let client = crate::bitbucket::client::Client::with_base(&srv.base, "e@x", "tok-secreto-123456").unwrap();
         let p = Provider::Bitbucket(BitbucketSession { client, workspace: "ws".into() });
-        let (user, repos) = p.sync(&db).await.unwrap();
+        let (user, repos) = p.sync(&db, Scope::Mine).await.unwrap();
         assert_eq!(user, "Eu");
         assert_eq!((repos[0].slug.as_str(), repos[0].open, repos[0].error.is_none()), ("r", 1, true));
         assert!(repos[0].fetch_error.as_deref().is_some_and(|e| e.contains("não achei o clone local")));
@@ -339,13 +371,32 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bitbucket_recusa_publicar_sem_chamar_a_api() {
+    async fn situacao_do_pr_nos_dois_provedores() {
+        let rr = |k: &str| RepoRef::new(k, "ws", "r").unwrap();
+        let srv = start(vec![ok(r#"{"state":"OPEN"}"#), ok(r#"{"state":"MERGED"}"#), ok(r#"{"state":"DECLINED"}"#)]);
+        let client = crate::bitbucket::client::Client::with_base(&srv.base, "e@x", "tok-secreto-123456").unwrap();
+        let bb = Provider::Bitbucket(BitbucketSession { client, workspace: "ws".into() });
+        for want in [PrState::Open, PrState::Merged, PrState::Declined] {
+            assert_eq!(bb.pr_state(&rr("bitbucket"), 1).await.unwrap(), want);
+        }
+        let bodies = [r#"{"state":"open","merged":false}"#, r#"{"state":"closed","merged":true}"#, r#"{"state":"closed","merged":false}"#, "{}"];
+        let srv = start(bodies.iter().map(|b| ok(b)).collect());
+        let api = github::Api::with_base(&srv.base, "tok".into()).unwrap();
+        let gh = Provider::Github(GithubSession { api, token: "tok".into() });
+        for want in [PrState::Open, PrState::Merged, PrState::Declined] {
+            assert_eq!(gh.pr_state(&rr("github"), 1).await.unwrap(), want);
+        }
+        assert!(gh.pr_state(&rr("github"), 1).await.is_err(), "resposta sem situação não apaga nada");
+    }
+
+    #[tokio::test]
+    async fn bitbucket_nao_tem_review_do_github() {
         let srv = start(vec![]);
         let client = crate::bitbucket::client::Client::with_base(&srv.base, "e@x", "tok-secreto-123456").unwrap();
         let p = Provider::Bitbucket(BitbucketSession { client, workspace: "ws".into() });
         let rr = RepoRef::new("bitbucket", "ws", "r").unwrap();
         let err = p.publish(&rr, 1, "abc", "corpo", "<!-- m -->", &[], false).await.unwrap_err();
-        assert_eq!(err.to_string(), "o Crivo não escreve no Bitbucket");
+        assert!(err.to_string().contains("não tem review"), "{err}");
         assert_eq!(p.requests(), 0);
     }
 
@@ -356,7 +407,7 @@ mod tests {
         crate::db::set_setting(&db.lock().unwrap(), "bitbucket.repos", &json!(["ws/app", "r"])).unwrap();
         let client = crate::bitbucket::client::Client::with_base(&srv.base, "e@x", "tok-secreto-123456").unwrap();
         let p = Provider::Bitbucket(BitbucketSession { client, workspace: "ws".into() });
-        let (_, repos) = p.sync(&db).await.unwrap();
+        let (_, repos) = p.sync(&db, Scope::Mine).await.unwrap();
         assert_eq!(repos.len(), 2);
         assert!(repos[0].slug == "ws/app" && repos[0].error.as_deref().is_some_and(|e| e.contains("inválido")), "{:?}", repos[0]);
         assert!(repos[1].slug == "r" && repos[1].error.is_none(), "{:?}", repos[1]);

@@ -50,6 +50,7 @@ const COMMITTER_DENY: &str = "Bash(git push*) \
      Bash(git branch --delete*) Bash(git branch --move*) Bash(git branch --copy*) Bash(git branch --force*) \
      Bash(git branch --set-upstream*) Bash(git branch --unset-upstream*) Bash(git branch --edit-description*) \
      Bash(git checkout*) Bash(git switch*) Bash(git reset*) Bash(git update-ref*) Bash(git commit --amend*) \
+     Bash(git diff*--output*) Bash(git log*--output*) \
      Edit Write NotebookEdit Agent";
 
 fn key(fix_id: &str) -> String {
@@ -166,22 +167,56 @@ impl SessionRow {
     }
 }
 
-/// Worktree do outro lado da task (front ↔ back), ao lado do `wt` da correção.
+/// Pasta dos worktrees dos repositórios relacionados da task, ao lado do `wt` da correção.
 fn related_dir(run_dir: &Path) -> PathBuf {
     run_dir.join("related")
 }
 
-/// Numa sessão já começada sem o projeto relacionado (correção anterior a ele, ou clone do par
-/// que só apareceu depois): cria agora e devolve o texto que apresenta o projeto ao agente.
+/// Repositórios relacionados da task (`review::related::gather`): o outro lado front ↔ back e os
+/// outros clones da pasta, menos os ocultados, com a branch da task. Sem rede.
+async fn related_repos(host: &Host, t: &Target, root: &Path, dir: &Path) -> Vec<review::related::Related> {
+    let key = review::card_key(&t.branch, &t.title);
+    let names = review::related::task_names(&t.branch, key.as_deref());
+    let (prs, hidden, branch_reviews) = with_db(host, |c| {
+        Ok((
+            review::related::task_prs(c, &t.slug, &t.branch, key.as_deref())?,
+            crate::branches::hidden(c)?,
+            review::related::branch_reviews(c, &names)?,
+        ))
+    })
+    .unwrap_or_default();
+    let clone = t.repo.as_ref().map(|r| r.clone_path(root));
+    let lookup = review::related::Lookup {
+        root: clone.as_deref().and_then(Path::parent).unwrap_or(root),
+        slug: &t.slug,
+        branch: &t.branch,
+        key: key.as_deref(),
+        base: &t.base,
+        hidden: &hidden,
+        prs: &prs,
+        branch_reviews: &branch_reviews,
+        local_first: t.kind != "pr",
+    };
+    review::related::gather(&lookup, dir).await
+}
+
+fn related_lines(list: &[review::related::Related], branch: &str) -> String {
+    list.iter().map(|r| format!("{}\n", r.prompt_line(branch))).collect()
+}
+
+/// Numa sessão já começada sem os projetos relacionados (correção anterior a eles, ou clone que
+/// só ganhou a branch depois): cria agora e devolve o texto que apresenta os projetos ao agente.
 async fn late_related(host: &Host, t: &Target, s: &SessionRow) -> String {
     let dir = related_dir(&s.run_dir);
-    if dir.join(".git").exists() {
+    if !review::related::worktrees(&dir).is_empty() {
         return String::new();
     }
     let Ok(root) = with_db(host, review::repos_root) else { return String::new() };
-    match review::related::prepare(&root, &t.slug, &t.branch, &t.base, &dir).await {
-        Some(r) => format!("{}\n\n", r.prompt_line(&t.branch)),
-        None => String::new(),
+    let list = related_repos(host, t, &root, &dir).await;
+    if list.is_empty() {
+        String::new()
+    } else {
+        format!("{}\n", related_lines(&list, &t.branch))
     }
 }
 
@@ -393,9 +428,11 @@ fn claim_with(run_dir: &Path, alive: impl Fn(&Path) -> bool) -> AppResult<()> {
     Ok(())
 }
 
-/// Linha de comando do app com janela (não do `comments`, do `-p` nem do `--sync`).
+/// Linha de comando do app com janela (não do `comments`, do `-p`, do `--sync` nem dos outros
+/// subcomandos de terminal, como o `serve`).
 fn is_app_cmdline(args: &[&str]) -> bool {
-    !args.iter().skip(1).any(|a| matches!(*a, "comments" | "-p" | "--print" | "--sync" | "-h" | "--help"))
+    let terminal_sub = matches!(args.get(1).copied(), Some("serve" | "review-open" | "publish" | "prs" | "install-skills"));
+    !terminal_sub && !args.iter().skip(1).any(|a| matches!(*a, "comments" | "-p" | "--print" | "--sync" | "-h" | "--help"))
 }
 
 /// Algum app com janela deste programa está aberto? Para o `.rpm` antigo, que não grava `app.pid`.
@@ -788,9 +825,7 @@ fn check_previous(host: &Host, prev: &Previous, force: bool) -> AppResult<()> {
 }
 
 fn create_session(host: &Host, t: &Target) -> AppResult<String> {
-    if git::is_protected(&t.branch) {
-        return Err(AppError::Invalid(format!("recusado: a branch {} é protegida", t.branch)));
-    }
+    t.ensure_writable()?;
     let state = host.state();
     let fix_id = new_id();
     let run_dir = state.db_path.parent().unwrap().join("fixes").join(&fix_id);
@@ -1106,7 +1141,7 @@ fn release(host: &Host, fix_id: &str, t: &Target, repo: &Path) {
 
 fn analyzer_opts(run_dir: &Path, schema: &str, jira: bool) -> AppResult<Vec<String>> {
     let related = related_dir(run_dir);
-    let mut allowed = review::READ_ONLY_TOOLS.replace("Agent ", "");
+    let mut allowed = review::guarded_tools(false);
     if jira { allowed.push_str(" ToolSearch mcp__atlassian__getJiraIssue"); }
     let mut opts: Vec<String> = vec![
         "--agent".into(), "comment-fixer".into(), "--agents".into(), review::agents_json(&["comment-fixer"])?,
@@ -1114,13 +1149,14 @@ fn analyzer_opts(run_dir: &Path, schema: &str, jira: bool) -> AppResult<Vec<Stri
         "--json-schema".into(), std::fs::read_to_string(review::assets().join("schemas").join(schema))?,
         "--add-dir".into(), run_dir.display().to_string(),
         "--allowedTools".into(), allowed,
-        "--disallowedTools".into(), "Edit Write NotebookEdit Agent mcp__claude-in-chrome__*".into(),
+        "--disallowedTools".into(), "Edit Write NotebookEdit WebFetch WebSearch Agent mcp__claude-in-chrome__*".into(),
     ];
-    if related.join(".git").exists() {
-        opts.extend(["--add-dir".into(), related.display().to_string()]);
+    for wt in review::related::worktrees(&related) {
+        opts.extend(["--add-dir".into(), wt.display().to_string()]);
     }
     // sem cache de 5 min: a conversa sobre os itens pode vir bem depois da análise
-    opts.extend(review::worker_config(false, jira));
+    // comentário de revisor é texto de fora: leitura só na execução e no clone
+    opts.extend(review::worker_config(jira, true));
     opts.extend(review::writing_style_opts());
     Ok(opts)
 }
@@ -1219,7 +1255,7 @@ async fn run_queue(host: &Host, fix_id: &str, t: &Target, repo: &Path, ctl: Arc<
                     items_file.display()
                 ),
             ),
-            None => (Session::New(uuid::Uuid::new_v4().to_string()), first_prompt(t, &s, &wt, &items_file, repo).await),
+            None => (Session::New(uuid::Uuid::new_v4().to_string()), first_prompt(host, t, &s, &wt, &items_file, repo).await),
         };
         let mut opts = analyzer_opts(&s.run_dir, "fix-analysis.json", s.card_key.is_some())?;
         opts.extend(["--max-turns".into(), "80".into(), "--max-budget-usd".into(), "3".into()]);
@@ -1227,10 +1263,10 @@ async fn run_queue(host: &Host, fix_id: &str, t: &Target, repo: &Path, ctl: Arc<
             session: session.clone(),
             name: format!("fix-rodada{round}"),
             opts,
-            prompt,
+            prompt: prompt + review::UNTRUSTED_NOTICE,
             cwd: wt.clone(),
             log_dir: s.run_dir.join("logs"),
-            env_extra: vec![],
+            env_extra: review::path_env(host.state(), &s.run_dir, repo, &wt),
             timeout: ANALYZE_TIMEOUT,
         };
         let out = claude::run(spec, ctl.clone(), |l| emit(host, fix_id, t, Some(&l), true)).await?;
@@ -1267,7 +1303,7 @@ async fn run_queue(host: &Host, fix_id: &str, t: &Target, repo: &Path, ctl: Arc<
     }
 }
 
-async fn first_prompt(t: &Target, s: &SessionRow, wt: &Path, items_file: &Path, repo: &Path) -> String {
+async fn first_prompt(host: &Host, t: &Target, s: &SessionRow, wt: &Path, items_file: &Path, repo: &Path) -> String {
     let base = git::run(repo, &["rev-parse", &format!("refs/remotes/origin/{}^{{commit}}", t.base)]).await.unwrap_or_else(|_| format!("origin/{}", t.base));
     let head = s.base_sha.clone().unwrap_or_default();
     let changed = git::run(wt, &["diff", "--name-only", &format!("{base}...HEAD")]).await.unwrap_or_default();
@@ -1289,15 +1325,12 @@ async fn first_prompt(t: &Target, s: &SessionRow, wt: &Path, items_file: &Path, 
         ),
         None => "CARD_KEY: (nenhuma)".into(),
     };
-    // o outro lado da task (front ↔ back), na mesma pasta dos clones
+    // os repositórios relacionados da task, na mesma pasta dos clones
     let related = match repo.parent() {
-        Some(root) => review::related::prepare(root, &t.slug, &t.branch, &t.base, &related_dir(&s.run_dir)).await,
-        None => None,
+        Some(root) => related_repos(host, t, root, &related_dir(&s.run_dir)).await,
+        None => Vec::new(),
     };
-    let related = match related {
-        Some(r) => format!("{}\n", r.prompt_line(&t.branch)),
-        None => "PROJETO_RELACIONADO: nenhum\n".into(),
-    };
+    let related = if related.is_empty() { "PROJETO_RELACIONADO: nenhum\n".to_owned() } else { related_lines(&related, &t.branch) };
     format!(
         "WORKTREE: {wt}\n{target}\nHEAD: {head}\nBASE: {base}\n{card_line}\nCONVENTIONS_FILE: {conventions}\n{related}COMMENTS_FILE: {items}\n\n\
          Confira cada item no código e devolva o veredito e, quando procede, a sugestão de correção.",
@@ -1537,14 +1570,16 @@ async fn turn(
     );
     let mut opts = analyzer_opts(&s.run_dir, "fix-turn.json", s.card_key.is_some())?;
     opts.extend(["--max-turns".into(), "40".into(), "--max-budget-usd".into(), "1.5".into()]);
+    let repo = with_db(host, |c| repo_of_target(c, t))?;
+    let env_extra = review::path_env(host.state(), &s.run_dir, &repo, &wt);
     let spec = Spec {
         session: Session::Resume(session_id.to_owned()),
         name: format!("fix-c{}", c.seq),
         opts,
-        prompt,
+        prompt: prompt + review::UNTRUSTED_NOTICE,
         cwd: wt,
         log_dir: s.run_dir.join("logs"),
-        env_extra: vec![],
+        env_extra,
         timeout: TURN_TIMEOUT,
     };
     let out = claude::run(spec, ctl, |l| emit(host, &c.fix_id, t, Some(&l), true)).await?;
@@ -1598,6 +1633,25 @@ pub fn approve(host: &Host, comment_id: i64) -> AppResult<Vec<String>> {
 
 // ---------------- commit, push e avanço da branch local ----------------
 
+impl Target {
+    /// A branch pode receber o commit? A `main` de um fork é do autor, não a protegida daqui.
+    fn ensure_writable(&self) -> AppResult<()> {
+        let fork = self.repo.as_ref().filter(|r| {
+            !self.source_repo.is_empty() && !self.source_repo.eq_ignore_ascii_case(&format!("{}/{}", r.owner, r.slug))
+        });
+        match fork {
+            Some(r) if !r.kind.fetches_forks() => Err(AppError::Invalid(format!(
+                "a PR {} vem de um fork, e o clone só tem as branches do repositório de destino; corrija pelo fork",
+                r.label(self.bb_id)
+            ))),
+            None if git::is_protected(&self.branch) => {
+                Err(AppError::Invalid(format!("recusado: a branch {} é protegida", self.branch)))
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
 /// Todos resolvidos → committer (Haiku). No PR, o app faz o push em seguida; na branch local,
 /// avança a branch (o push é `push_branch`). Em segundo plano.
 pub fn commit(host: Host, fix_id: String) -> AppResult<Running> {
@@ -1630,9 +1684,7 @@ pub fn commit(host: Host, fix_id: String) -> AppResult<Running> {
     if !rows.iter().any(|r| r.7) {
         return Err(AppError::Invalid("nenhuma sugestão foi aprovada: não há o que commitar".into()));
     }
-    if git::is_protected(&t.branch) {
-        return Err(AppError::Invalid(format!("recusado: a branch {} é protegida", t.branch)));
-    }
+    t.ensure_writable()?;
     claim(&host, &fix_id)?;
     let ctl = Arc::new(RunCtl::default());
     {
@@ -1653,8 +1705,8 @@ pub fn commit(host: Host, fix_id: String) -> AppResult<Running> {
         .filter(|r| r.7)
         .map(|r| {
             let place = if r.2.is_empty() { String::new() } else { format!(", {}{}", r.2, r.3.map(|l| format!(":{l}")).unwrap_or_default()) };
-            let body: String = r.4.chars().take(240).collect();
-            format!("- C{} ({}{place}): \"{}\" → {}", r.0, r.1, body.replace('\n', " "), r.5.replace('\n', " "))
+            // sem o texto do comentário: quem comenta no PR não fala com o agente que tem o git na mão
+            format!("- C{}{place}: {}", r.0, r.5.replace('\n', " "))
         })
         .collect();
     let task = tauri::async_runtime::spawn(async move {
@@ -1700,16 +1752,20 @@ async fn commit_and_finish(
     let head = git::run(&wt, &["rev-parse", "HEAD"]).await?;
     if !dirty.is_empty() {
         set_stage(host, fix_id, t, "committer (Haiku) criando o commit");
-        run_committer(host, fix_id, s, t, summary, ctl.clone(), &log).await?;
-        let new_head = git::run(&wt, &["rev-parse", "HEAD"]).await?;
-        if new_head == head {
-            return Err(AppError::Invalid("o committer não criou o commit; veja o log".into()));
-        }
-        let left = git::run(&wt, &["status", "--porcelain"]).await?;
-        if !left.is_empty() {
-            return Err(AppError::Invalid(format!(
-                "o commit foi criado, mas ficaram arquivos de fora; nada foi enviado. Arquivos:\n{left}"
-            )));
+        git::run(&wt, &["add", "-A"]).await?;
+        let staged = git::run(&wt, &["diff", "--cached", "--name-only", "--no-renames", "-z"]).await?;
+        let tree = git::run(&wt, &["write-tree"]).await?;
+        let refused = match run_committer(host, fix_id, s, t, summary, ctl.clone(), &log).await {
+            Ok(()) => bad_commit(host, &wt, &head, &staged).await.unwrap_or_else(|e| Some(e.to_string())),
+            Err(e) => Some(e.to_string()),
+        };
+        if let Some(why) = refused {
+            // volta ao que a pessoa aprovou, sem commit e sem o que o agente deixou no worktree: senão
+            // a próxima tentativa enviaria a sobra como parte da correção
+            git::run(&wt, &["reset", "-q", "--soft", &head]).await?;
+            git::run(&wt, &["read-tree", "--reset", "-u", &tree]).await?;
+            git::run(&wt, &["clean", "-fdq"]).await?;
+            return Err(AppError::Invalid(format!("nada foi commitado nem enviado: {why}")));
         }
     } else if head == base {
         return Err(AppError::Invalid("não há alteração no worktree para commitar".into()));
@@ -1722,6 +1778,9 @@ async fn commit_and_finish(
         set_stage(host, fix_id, t, &format!("push para {}", t.branch));
         let rr = t.repo.as_ref().ok_or_else(|| AppError::Invalid("correção de PR sem repositório".into()))?;
         let provider = crate::hosting::Provider::connect(rr.kind, &host.state().db, host.state().secrets.as_ref()).await?;
+        if provider.pr_state(rr, t.bb_id).await? != crate::cleanup::PrState::Open {
+            return Err(AppError::Invalid(format!("a PR não está mais aberta; o commit {short} continua no worktree e nada foi enviado")));
+        }
         let pushed = provider.push(&wt, &t.source_repo, &t.branch).await;
         pushed.map_err(|e| {
             AppError::Invalid(format!(
@@ -1738,6 +1797,34 @@ async fn commit_and_finish(
         log(&format!("branch {} agora em {short} {subject}", t.branch));
     }
     Ok((sha, subject))
+}
+
+/// O commit do agente é o que o app preparou? Um commit só, sobre a base, com os mesmos arquivos
+/// (o conteúdo pode mudar: hook que formata), e sem credencial na mensagem.
+async fn bad_commit(host: &Host, wt: &Path, head: &str, staged: &str) -> AppResult<Option<String>> {
+    if git::run(wt, &["rev-parse", "HEAD"]).await? == head {
+        return Ok(Some("o committer não criou o commit; veja o log".into()));
+    }
+    let parents = git::run(wt, &["log", "-1", "--format=%P"]).await?;
+    if parents != head {
+        return Ok(Some("o committer mexeu no histórico em vez de criar um commit só".into()));
+    }
+    let files = git::run(wt, &["diff", "--name-only", "--no-renames", "-z", head, "HEAD"]).await?;
+    if files != staged {
+        return Ok(Some("os arquivos do commit não são os da correção".into()));
+    }
+    let left = git::run(wt, &["status", "--porcelain"]).await?;
+    if !left.is_empty() {
+        return Ok(Some(format!("ficaram arquivos fora do commit:\n{left}")));
+    }
+    let message = git::run(wt, &["log", "-1", "--format=%B"]).await?;
+    let secrets = review::outgoing::outgoing_secrets(host.state().secrets.as_ref())?;
+    let refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
+    Ok(match review::redact_outgoing(&message, &refs) {
+        Ok(clean) if clean == message => None,
+        Ok(_) => Some("a mensagem traz um segredo".into()),
+        Err(why) => Some(why),
+    })
 }
 
 async fn run_committer(
@@ -2064,6 +2151,11 @@ mod tests {
         assert!(!is_app_cmdline(&["pr-review-orchestrator", "-p", "PROJ-1"]));
         assert!(!is_app_cmdline(&["pr-review-orchestrator", "--sync"]));
         assert!(!is_app_cmdline(&["pr-review-orchestrator", "--help"]));
+        // os outros modos de terminal também não são a janela
+        for sub in ["serve", "review-open", "publish", "prs", "install-skills"] {
+            assert!(!is_app_cmdline(&["/usr/bin/pr-review-orchestrator", sub]), "{sub}");
+        }
+        assert!(!is_app_cmdline(&["pr-review-orchestrator", "serve", "--port", "8080"]));
     }
 
     #[test]
@@ -2159,5 +2251,19 @@ mod tests {
         let err = advance_local(&repo, "PROJ-1", &old, &new).await.unwrap_err().to_string();
         assert!(err.contains("recebeu commits"), "{err}");
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn analise_de_comentario_so_le_na_execucao_e_no_clone() {
+        let opts = analyzer_opts(Path::new("/dados/fixes/f1"), "fix-turn.json", false).unwrap().join(" ");
+        for guard in ["guard-git.py", "guard-bash.py", "guard-paths.py", "WebFetch"] {
+            assert!(opts.contains(guard), "{guard}");
+        }
+        let host = review::CliHost::for_test(crate::db::open_in_memory().unwrap(), "/dados/app.db".into());
+        let env = review::path_env(&host.state, Path::new("/dados/fixes/f1"), Path::new("/clones/app"), Path::new("/dados/fixes/f1/wt"));
+        let get = |k: &str| env.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str()).unwrap_or("");
+        assert!(get("CRIVO_PATH_ROOTS").contains("/dados/fixes/f1") && get("CRIVO_PATH_ROOTS").contains("/clones/app"));
+        assert_eq!(get("CRIVO_PATH_DENY"), r#"["/dados"]"#);
+        assert_eq!(get("GIT_CONFIG_KEY_0"), "safe.bareRepository");
     }
 }

@@ -10,6 +10,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 use super::client::Client;
+use crate::hosting::Scope;
 use crate::error::AppResult;
 
 const FIELDS: &str = "next,values.id,values.title,values.description,values.state,values.created_on,\
@@ -17,7 +18,7 @@ values.updated_on,values.links.html.href,values.author.uuid,values.author.displa
 values.reviewers.uuid,values.reviewers.display_name,values.participants.user.uuid,\
 values.participants.user.display_name,values.participants.role,values.participants.approved,\
 values.participants.state,values.source.branch.name,values.source.commit.hash,\
-values.source.repository.full_name,values.destination.branch.name,values.destination.commit.hash,values.comment_count";
+values.source.repository.full_name,values.destination.branch.name,values.destination.commit.hash,values.comment_count,values.draft";
 
 #[derive(Debug, Deserialize)]
 struct Page {
@@ -45,6 +46,8 @@ pub struct BbPr {
     pub destination: Endpoint,
     #[serde(default)]
     pub comment_count: Option<i64>,
+    #[serde(default)]
+    pub draft: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -118,6 +121,27 @@ async fn search(client: &Client, ws: &str, slug: &str, q: &str) -> AppResult<Vec
     Ok(out)
 }
 
+/// Todos os PRs abertos do repo numa busca só. Os de outra pessoa entram como `review_requested`
+/// (é a categoria da lista "Para eu revisar", mesmo sem eu ser revisor); os meus, como `authored`.
+pub async fn fetch_repo_all(client: &Client, ws: &str, slug: &str, me: &str) -> AppResult<Vec<(BbPr, &'static str)>> {
+    let all = search(client, ws, slug, r#"state="OPEN""#).await?;
+    Ok(all
+        .into_iter()
+        .map(|pr| {
+            let cat = if pr.author.uuid.as_deref() == Some(me) { "authored" } else { "review_requested" };
+            (pr, cat)
+        })
+        .collect())
+}
+
+/// PRs abertos do repo conforme o escopo do sync.
+pub async fn fetch_repo_scoped(client: &Client, ws: &str, slug: &str, me: &str, scope: Scope) -> AppResult<Vec<(BbPr, &'static str)>> {
+    match scope {
+        Scope::Mine => fetch_repo(client, ws, slug, me).await,
+        Scope::All => fetch_repo_all(client, ws, slug, me).await,
+    }
+}
+
 /// PRs abertos do repo em que `me` é reviewer ou autor, sem duplicados, com a categoria.
 pub async fn fetch_repo(client: &Client, ws: &str, slug: &str, me: &str) -> AppResult<Vec<(BbPr, &'static str)>> {
     let as_reviewer = search(client, ws, slug, &format!(r#"state="OPEN" AND reviewers.uuid="{me}""#)).await?;
@@ -169,7 +193,14 @@ fn reviewers_of(pr: &BbPr) -> Vec<Reviewer> {
     out
 }
 
-pub fn upsert_repo_prs(conn: &mut Connection, ws: &str, slug: &str, prs: &[(BbPr, &str)]) -> AppResult<usize> {
+/// O código vem de outro repositório (fork)? Repositório de origem apagado conta como fork.
+pub fn from_fork(pr: &BbPr, ws: &str, slug: &str) -> bool {
+    let from = pr.source.repository.as_ref().and_then(|r| r.full_name.as_deref());
+    !from.is_some_and(|f| f.eq_ignore_ascii_case(&format!("{ws}/{slug}")))
+}
+
+/// `private`: num repositório privado, só quem tem acesso abre PR, mesmo de um fork.
+pub fn upsert_repo_prs(conn: &mut Connection, ws: &str, slug: &str, prs: &[(BbPr, &str)], private: bool) -> AppResult<usize> {
     let tx = conn.transaction()?;
     tx.execute(
         "INSERT INTO repositories (provider, workspace, slug) VALUES ('bitbucket', ?1, ?2) ON CONFLICT (provider, workspace, slug) DO NOTHING",
@@ -196,9 +227,9 @@ pub fn upsert_repo_prs(conn: &mut Connection, ws: &str, slug: &str, prs: &[(BbPr
             "INSERT INTO pull_requests (repository_id, bb_id, title, description, url, author_uuid, author_name,
                reviewers_json, participants_json, source_branch, dest_branch, source_sha, dest_sha, source_repo,
                state, created_on, updated_on, category, changes_requested, last_synced_sha, changed_since_sync, synced_at,
-               comment_count)
+               comment_count, external, draft)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, '[]', ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?11, ?19,
-               strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), ?20)
+               strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), ?20, ?21, ?22)
              ON CONFLICT (repository_id, bb_id) DO UPDATE SET
                title = excluded.title, description = excluded.description, url = excluded.url,
                author_uuid = excluded.author_uuid, author_name = excluded.author_name,
@@ -208,7 +239,7 @@ pub fn upsert_repo_prs(conn: &mut Connection, ws: &str, slug: &str, prs: &[(BbPr
                updated_on = excluded.updated_on, category = excluded.category,
                changes_requested = excluded.changes_requested, last_synced_sha = excluded.last_synced_sha,
                changed_since_sync = excluded.changed_since_sync, synced_at = excluded.synced_at,
-               comment_count = excluded.comment_count",
+               comment_count = excluded.comment_count, external = excluded.external, draft = excluded.draft",
             params![
                 repo_id,
                 pr.id,
@@ -230,6 +261,8 @@ pub fn upsert_repo_prs(conn: &mut Connection, ws: &str, slug: &str, prs: &[(BbPr
                 changes_requested,
                 changed,
                 pr.comment_count,
+                !private && *cat == "review_requested" && from_fork(pr, ws, slug),
+                pr.draft,
             ],
         )?;
         seen.push(pr.id);
@@ -251,7 +284,7 @@ pub fn upsert_repo_prs(conn: &mut Connection, ws: &str, slug: &str, prs: &[(BbPr
 
 #[cfg(test)]
 mod tests {
-    use super::super::client::testserver::{ok, start_with};
+    use super::super::client::testserver::{ok, start, start_with};
     use super::*;
     use crate::db;
 
@@ -287,12 +320,26 @@ mod tests {
         assert!(reqs[1].contains("page=2"), "{}", reqs[1]);
     }
 
+    #[tokio::test]
+    async fn escopo_all_traz_todos_numa_busca_so() {
+        let (p1, p2) = (pr_json(1, "{outro}", "s1", ""), pr_json(2, "{eu}", "s2", ""));
+        let srv = start(vec![ok(&format!(r#"{{"values":[{p1},{p2}]}}"#))]);
+        let client = Client::with_base(&srv.base, "e@x", "tok-secreto-123456").unwrap();
+        let got = fetch_repo_scoped(&client, "ws", "r", "{eu}", Scope::All).await.unwrap();
+        let cats: Vec<(i64, &str)> = got.iter().map(|(p, c)| (p.id, *c)).collect();
+        assert_eq!(cats, vec![(1, "review_requested"), (2, "authored")]);
+        let reqs = srv.requests.lock().unwrap();
+        assert_eq!(reqs.len(), 1);
+        assert!(reqs[0].contains("q=state%3D%22OPEN%22&pagelen=50"), "{}", reqs[0]);
+        assert!(!reqs[0].contains("AND"), "sem filtro de revisor nem de autor: {}", reqs[0]);
+    }
+
     #[test]
     fn nao_grava_no_repositorio_do_github_de_mesmo_nome() {
         let mut conn = db::open_in_memory().unwrap();
         conn.execute("INSERT INTO repositories (id, provider, workspace, slug) VALUES (1, 'github', 'ws', 'r')", []).unwrap();
         let pr = serde_json::from_str::<BbPr>(&pr_json(1, "{a}", "s1", "")).unwrap();
-        upsert_repo_prs(&mut conn, "ws", "r", &[(pr, "authored")]).unwrap();
+        upsert_repo_prs(&mut conn, "ws", "r", &[(pr, "authored")], false).unwrap();
         let provider: String = conn
             .query_row("SELECT r.provider FROM pull_requests p JOIN repositories r ON r.id = p.repository_id", [], |r| r.get(0))
             .unwrap();
@@ -305,7 +352,7 @@ mod tests {
         let parse = |s: String| serde_json::from_str::<BbPr>(&s).unwrap();
         let a = parse(pr_json(1, "{a}", "s1", r#","participants":[{"user":{"uuid":"{x}","display_name":"X"},"role":"REVIEWER","approved":false,"state":"changes_requested"}]"#));
         let b = parse(pr_json(2, "{a}", "s2", r#","reviewers":[{"uuid":"{y}","display_name":"Y"}]"#));
-        upsert_repo_prs(&mut conn, "ws", "r", &[(a.clone(), "review_requested"), (b, "authored")]).unwrap();
+        upsert_repo_prs(&mut conn, "ws", "r", &[(a.clone(), "review_requested"), (b, "authored")], false).unwrap();
 
         let row = |conn: &Connection, id: i64| -> (String, bool, bool, String) {
             conn.query_row(
@@ -320,9 +367,28 @@ mod tests {
 
         // 2º sync: PR 1 com commit novo, PR 2 sumiu
         let a2 = parse(pr_json(1, "{a}", "s1-novo", ""));
-        upsert_repo_prs(&mut conn, "ws", "r", &[(a2, "review_requested")]).unwrap();
+        upsert_repo_prs(&mut conn, "ws", "r", &[(a2, "review_requested")], false).unwrap();
         let (st1, cr1, ch1, _) = row(&conn, 1);
         assert_eq!((st1.as_str(), cr1, ch1), ("OPEN", false, true));
         assert_eq!(row(&conn, 2).0, "GONE");
+    }
+
+    #[test]
+    fn fork_de_repositorio_publico_e_de_fora() {
+        let mut conn = db::open_in_memory().unwrap();
+        let own: BbPr = serde_json::from_str(&pr_json(1, "{x}", "s1", "")).unwrap();
+        let mut fork: BbPr = serde_json::from_str(&pr_json(2, "{x}", "s2", r#","draft":true"#)).unwrap();
+        fork.source.repository = Some(Repo { full_name: Some("x/r".into()) });
+        let prs = [(own, "review_requested"), (fork.clone(), "review_requested")];
+        let flags = |c: &Connection| -> Vec<(bool, bool)> {
+            let mut st = c.prepare("SELECT external, draft FROM pull_requests ORDER BY bb_id").unwrap();
+            st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().collect::<Result<_, _>>().unwrap()
+        };
+        upsert_repo_prs(&mut conn, "ws", "r", &prs, false).unwrap();
+        assert_eq!(flags(&conn), [(false, false), (true, true)]);
+        upsert_repo_prs(&mut conn, "ws", "r", &prs, true).unwrap();
+        assert_eq!(flags(&conn), [(false, false), (false, true)], "privado: quem abriu tem acesso");
+        upsert_repo_prs(&mut conn, "ws", "r", &[(fork, "authored")], false).unwrap();
+        assert!(!flags(&conn)[1].0, "o meu PR");
     }
 }

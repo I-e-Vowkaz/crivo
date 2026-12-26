@@ -21,7 +21,8 @@ const agent: Record<string, string> = {
   "judge-sonnet": "Sonnet · juiz",
   "audit-opus": "Opus · auditoria",
   "rc-sonnet": "Sonnet · pedido de mudanças",
-  "browser-haiku": "Haiku · navegador",
+  "card-check-sonnet": "Sonnet · critérios do card",
+  "delivery-sonnet": "Sonnet · relato da entrega",
 };
 const callText = (c: RunCall) =>
   [agent[c.name] ?? c.name, took(c.duration_ms), c.cost_usd ? usd(c.cost_usd) : "", c.turns ? `${c.turns} turno(s)` : ""]

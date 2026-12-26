@@ -101,6 +101,11 @@ async fn project(root: &Path, slug: String) -> Project {
     }
 }
 
+/// Projetos ocultados pelo usuário em Minhas branches (configuração `branches.hidden`).
+pub fn hidden(conn: &rusqlite::Connection) -> AppResult<Vec<String>> {
+    Ok(crate::db::get_setting(conn, "branches.hidden")?.and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default())
+}
+
 /// Os clones da pasta, do que teve commit mais recente para o mais antigo. Os de `hidden`
 /// (ocultados pelo usuário; voltam pelas Configurações) nem são lidos.
 pub async fn list(root: &Path, hidden: &[String]) -> AppResult<Vec<Project>> {

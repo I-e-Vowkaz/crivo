@@ -11,7 +11,11 @@
         "required": ["project", "status", "conflicts"],
         "properties": {
           "project": { "type": "string", "enum": ["back", "front"] },
-          "status": { "type": "string", "enum": ["ok", "sem_card", "sem_alteracoes", "erro"] },
+          "status": {
+            "type": "string",
+            "enum": ["ok", "sem_card", "sem_alteracoes", "erro"],
+            "description": "Use erro, com o motivo em note, se não conseguiu ler o diff do PR (comando negado ou com falha)"
+          },
           "conflicts": { "type": "array", "items": { "type": "string" } },
           "note": { "type": "string" }
         }

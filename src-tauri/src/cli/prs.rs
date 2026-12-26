@@ -3,7 +3,7 @@
 
 use serde_json::Value;
 
-use super::{cli_host, sync};
+use super::{DEFAULT_SLOTS, cli_host, sync};
 use crate::commands;
 
 const USAGE: &str = "\
@@ -60,7 +60,7 @@ pub fn run(argv: &[String]) -> i32 {
             return 2;
         }
     };
-    let cli = match cli_host(false) {
+    let cli = match cli_host(false, DEFAULT_SLOTS) {
         Ok(c) => c,
         Err(code) => return code,
     };

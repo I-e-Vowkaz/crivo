@@ -1,6 +1,6 @@
 //! Comandos chamados pela UI (`invoke`). Nenhum devolve segredo.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use rusqlite::Connection;
@@ -23,10 +23,10 @@ pub struct AppState {
     pub secrets: Box<dyn SecretStore>,
     pub db_path: PathBuf,
     pub reviews: review::Registry,
-    /// No máximo 5 reviews ao mesmo tempo; os demais esperam na fila.
+    /// No máximo `review_slots_max` reviews ao mesmo tempo (5 no app); os demais esperam na fila.
     pub review_slots: std::sync::Arc<tokio::sync::Semaphore>,
-    /// Um navegador só: um Browser Tester por vez.
-    pub browser_lock: tokio::sync::Mutex<()>,
+    /// Tamanho de `review_slots` (o semáforo não diz), para o texto da fila.
+    pub review_slots_max: usize,
     pub publish_lock: tokio::sync::Mutex<()>,
     /// Limite de uso do Claude atingido: reviews pausam e o chat recusa até liberar.
     pub claude_limit: Mutex<Option<review::LimitState>>,
@@ -106,6 +106,18 @@ pub async fn bitbucket_save_token(state: State<'_, AppState>, value: String) -> 
     bitbucket::record_validation(&conn, &account)
 }
 
+/// Repositórios do workspace, para marcar os monitorados na tela de configuração.
+/// Usa o email e o workspace salvos e o token do cofre; só leitura.
+#[tauri::command]
+pub async fn bitbucket_list_repos(state: State<'_, AppState>) -> AppResult<Vec<bitbucket::RepoInfo>> {
+    let (email, workspace) = bitbucket::account_settings(&*state.conn()?)?;
+    let token = state
+        .secrets
+        .get(&SecretKind::Bitbucket.account())?
+        .ok_or_else(|| AppError::Invalid("salve o token do Bitbucket primeiro".into()))?;
+    bitbucket::list_repos(&Client::new(&email, &token)?, &workspace).await
+}
+
 /// Revalida o token já salvo (ex.: depois de trocar o email ou o workspace).
 #[tauri::command]
 pub async fn bitbucket_validate(state: State<'_, AppState>) -> AppResult<Account> {
@@ -157,10 +169,32 @@ pub async fn github_use_gh(state: State<'_, AppState>) -> AppResult<GithubAccoun
 
 #[tauri::command]
 pub fn github_login() -> AppResult<()> {
-    std::process::Command::new("x-terminal-emulator")
-        .args(["-e", "gh", "auth", "login", "--hostname", "github.com", "--web", "--git-protocol", "https"])
-        .spawn().map_err(|e| AppError::Invalid(format!("não consegui abrir o terminal para gh auth login: {e}")))?;
-    Ok(())
+    // o `x-terminal-emulator` só existe no Debian e no Ubuntu
+    let terminals = [
+        ("x-terminal-emulator", "-e"),
+        ("ptyxis", "--"),
+        ("gnome-terminal", "--"),
+        ("kgx", "--"),
+        ("konsole", "-e"),
+        ("xfce4-terminal", "-x"),
+        ("kitty", "--"),
+        ("alacritty", "-e"),
+        ("foot", "--"),
+        ("xterm", "-e"),
+    ];
+    for (term, exec) in terminals {
+        let opened = std::process::Command::new(term)
+            .args([exec, "gh", "auth", "login", "--hostname", "github.com", "--web", "--git-protocol", "https"])
+            .spawn();
+        if let Ok(mut child) = opened {
+            // espera o terminal fechar, para ele não virar zumbi
+            std::thread::spawn(move || child.wait());
+            return Ok(());
+        }
+    }
+    Err(AppError::Invalid(
+        "não achei um terminal para abrir; rode você mesmo: gh auth login --hostname github.com --web --git-protocol https".into(),
+    ))
 }
 
 #[tauri::command]
@@ -175,10 +209,49 @@ pub fn setting_set(state: State<'_, AppState>, key: String, value: Value) -> App
 
 // ---------------- PRs ----------------
 
-/// Busca nos provedores os PRs abertos em que sou reviewer ou autor, em todos os repos monitorados.
+/// Busca nos provedores os PRs abertos dos repositórios monitorados, conforme o `sync.scope`.
 #[tauri::command]
-pub async fn sync_prs(state: State<'_, AppState>) -> AppResult<hosting::SyncResult> {
-    sync_all(&state.db, state.secrets.as_ref()).await
+pub async fn sync_prs(app: tauri::AppHandle, state: State<'_, AppState>) -> AppResult<hosting::SyncResult> {
+    let result = sync_all(&state.db, state.secrets.as_ref()).await?;
+    tauri::async_runtime::spawn(async move { crate::cleanup::closed_prs(&review::Host::App(app)).await });
+    Ok(result)
+}
+
+/// Publica os achados do review no PR (só quando o usuário pede). `seqs` limita a esses achados;
+/// sem ele vão os bugs válidos (e as melhorias, se `improvements`). `request_changes` pede
+/// mudanças no lugar de só comentar, onde o provedor aceita (GitHub).
+#[tauri::command]
+pub async fn review_publish(
+    state: State<'_, AppState>,
+    run_id: String,
+    seqs: Option<Vec<i64>>,
+    improvements: Option<bool>,
+    request_changes: Option<bool>,
+) -> AppResult<review::publish::PublishResult> {
+    let _lock = state.publish_lock.lock().await;
+    let opts = review::publish::Opts {
+        only: seqs.as_deref(),
+        what: if improvements.unwrap_or(false) { review::publish::What::All } else { review::publish::What::Bugs },
+        request_changes: request_changes.unwrap_or(false),
+    };
+    review::publish::publish(&state.db, state.secrets.as_ref(), &run_id, opts).await
+}
+
+/// O texto de cada achado no formato que vai para o PR (Markdown), para o "Copiar".
+#[tauri::command]
+pub fn review_comment_text(state: State<'_, AppState>, run_id: String, seqs: Vec<i64>) -> AppResult<Vec<String>> {
+    let view = run_view(&*state.conn()?, &run_id)?;
+    Ok(seqs
+        .iter()
+        .filter_map(|n| view.findings.iter().find(|f| f.seq == *n))
+        .map(|f| review::publish::comment_markdown(f, view.card_key.as_deref()))
+        .collect())
+}
+
+/// `seq → link` dos achados já publicados no PR (o link pode faltar).
+#[tauri::command]
+pub fn review_published(state: State<'_, AppState>, run_id: String) -> AppResult<std::collections::BTreeMap<i64, Option<String>>> {
+    review::publish::published(&*state.conn()?, &run_id)
 }
 
 fn lock(db: &Mutex<Connection>) -> AppResult<std::sync::MutexGuard<'_, Connection>> {
@@ -188,6 +261,19 @@ fn lock(db: &Mutex<Connection>) -> AppResult<std::sync::MutexGuard<'_, Connectio
 /// O sync em si: usado pela tela e pelo modo sem janela (`--sync`, timer das 10h). Cada provedor
 /// configurado vem da factory; a falha de um vira uma linha de erro e não impede o outro.
 pub async fn sync_all(db: &Mutex<Connection>, store: &dyn SecretStore) -> AppResult<hosting::SyncResult> {
+    sync_all_with(db, store, None).await
+}
+
+/// `scope` força o escopo do sync; sem ele vale a configuração `sync.scope`.
+pub async fn sync_all_with(
+    db: &Mutex<Connection>,
+    store: &dyn SecretStore,
+    scope: Option<hosting::Scope>,
+) -> AppResult<hosting::SyncResult> {
+    let scope = match scope {
+        Some(s) => s,
+        None => hosting::Scope::from_setting(db::get_setting(&*lock(db)?, "sync.scope")?.as_ref()),
+    };
     let kinds = hosting::Provider::configured(&*lock(db)?)?;
     if kinds.is_empty() {
         return Err(AppError::Invalid("configure ao menos um repositório Bitbucket ou GitHub".into()));
@@ -201,7 +287,7 @@ pub async fn sync_all(db: &Mutex<Connection>, store: &dyn SecretStore) -> AppRes
                 continue;
             }
         };
-        match provider.sync(db).await {
+        match provider.sync(db, scope).await {
             Ok((user, repos)) => {
                 if result.user.is_empty() {
                     result.user = user;
@@ -261,6 +347,46 @@ pub struct PrView {
     comment_count: Option<i64>,
     /// Última análise dos comentários (só nos meus PRs).
     fix: Option<crate::fix::FixSummary>,
+    /// PR aberto do outro lado da mesma task (front ↔ back, pela branch ou pela chave do card).
+    peer: Option<PeerView>,
+}
+
+#[derive(Serialize, Clone)]
+pub struct PeerView {
+    id: i64,
+    repo: String,
+    bb_id: i64,
+    url: String,
+    /// Também está em "Para eu revisar" (não é meu).
+    review_requested: bool,
+}
+
+/// O par de cada PR na própria lista: o PR aberto do outro repo (`<x>-front` ↔ `<x>-back`) com a
+/// mesma branch ou, senão, com a mesma chave de card; entre iguais, o atualizado por último
+/// (a lista vem nessa ordem). Mesma regra do `review::related::peer_pr`.
+fn pair_peers(prs: &mut [PrView]) {
+    use crate::review::related;
+    let peers: Vec<Option<PeerView>> = prs
+        .iter()
+        .map(|p| {
+            let slug = related::peer_slug(&p.repo)?;
+            let key = review::card_key(&p.source_branch, &p.title);
+            let side = || prs.iter().filter(|q| q.repo == slug);
+            let q = side()
+                .find(|q| q.source_branch.eq_ignore_ascii_case(&p.source_branch))
+                .or_else(|| side().find(|q| related::same_task(&q.source_branch, &q.title, &p.source_branch, key.as_deref())))?;
+            Some(PeerView {
+                id: q.id,
+                repo: q.repo.clone(),
+                bb_id: q.bb_id,
+                url: q.url.clone(),
+                review_requested: q.category == "review_requested",
+            })
+        })
+        .collect();
+    for (p, peer) in prs.iter_mut().zip(peers) {
+        p.peer = peer;
+    }
 }
 
 #[derive(Serialize)]
@@ -354,12 +480,14 @@ pub fn pr_list(conn: &Connection) -> AppResult<PrList> {
                 },
                 comment_count: r.get(25)?,
                 fix: None,
+                peer: None,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
     for pr in &mut prs {
         pr.fix = fixes.remove(&format!("pr:{}", pr.id));
     }
+    pair_peers(&mut prs);
     let last_sync: Option<String> = conn
         .query_row("SELECT max(finished_at) FROM sync_runs WHERE status IN ('completed', 'failed')", [], |r| r.get(0))?;
     Ok(PrList { prs, last_sync })
@@ -378,6 +506,12 @@ pub fn review_start(app: tauri::AppHandle, pr_id: i64) -> AppResult<String> {
     review::start(review::Host::App(app), pr_id)
 }
 
+/// "Revisar" em Para eu revisar: o PR e os outros repositórios da mesma task (`review::task`).
+#[tauri::command]
+pub async fn review_start_task(app: tauri::AppHandle, pr_id: i64) -> AppResult<review::task::TaskStart> {
+    review::task::start(review::Host::App(app), pr_id).await
+}
+
 #[tauri::command]
 pub fn review_cancel(state: State<'_, AppState>, run_id: String) -> AppResult<()> {
     review::cancel(&state, &run_id)
@@ -385,97 +519,97 @@ pub fn review_cancel(state: State<'_, AppState>, run_id: String) -> AppResult<()
 
 #[derive(Serialize)]
 pub struct FindingView {
-    seq: i64,
-    project: Option<String>,
-    kind: Option<String>,
-    severity: Option<String>,
-    severity_reason: Option<String>,
-    impact: Option<String>,
-    file: Option<String>,
-    line: Option<i64>,
-    title: Option<String>,
-    description: Option<String>,
-    steps: Vec<String>,
-    pattern_ref: Option<String>,
-    confidence: Option<String>,
-    markdown: Option<String>,
-    validation: String,
-    reject_reason: Option<String>,
-    in_diff: Option<bool>,
-    audit_decision: Option<String>,
-    audit_new_severity: Option<String>,
-    audit_rationale: Option<String>,
+    pub(crate) seq: i64,
+    pub(crate) project: Option<String>,
+    pub(crate) kind: Option<String>,
+    pub(crate) severity: Option<String>,
+    pub(crate) severity_reason: Option<String>,
+    pub(crate) impact: Option<String>,
+    pub(crate) file: Option<String>,
+    pub(crate) line: Option<i64>,
+    pub(crate) title: Option<String>,
+    pub(crate) description: Option<String>,
+    pub(crate) steps: Vec<String>,
+    pub(crate) pattern_ref: Option<String>,
+    pub(crate) confidence: Option<String>,
+    pub(crate) markdown: Option<String>,
+    pub(crate) validation: String,
+    pub(crate) reject_reason: Option<String>,
+    pub(crate) in_diff: Option<bool>,
+    pub(crate) audit_decision: Option<String>,
+    pub(crate) audit_new_severity: Option<String>,
+    pub(crate) audit_rationale: Option<String>,
     /// Só em melhoria (`kind = "melhoria"`): categoria, o que garante a equivalência e a forma simples.
-    category: Option<String>,
-    evidence: Option<String>,
+    pub(crate) category: Option<String>,
+    pub(crate) evidence: Option<String>,
     /// Forma livre das melhorias gravadas antes da migration 0008.
-    suggestion: Option<String>,
+    pub(crate) suggestion: Option<String>,
     /// Melhoria no formato do Qodo: trecho literal (`line..=end_line`), substituição completa e
     /// nota do juiz (0 a 10) com a importância derivada dela.
-    end_line: Option<i64>,
-    existing_code: Option<String>,
-    improved_code: Option<String>,
-    score: Option<i64>,
-    score_why: Option<String>,
-    importance: Option<String>,
+    pub(crate) end_line: Option<i64>,
+    pub(crate) existing_code: Option<String>,
+    pub(crate) improved_code: Option<String>,
+    pub(crate) score: Option<i64>,
+    pub(crate) score_why: Option<String>,
+    pub(crate) importance: Option<String>,
     /// Pedido de mudanças (`rc-validator`): bloqueante, sugestao ou fora; o principal, quando
     /// este repete outro; o comentário pronto e o porquê (só para o revisor).
-    rc_decision: Option<String>,
-    rc_duplicate_of: Option<i64>,
-    rc_body: Option<String>,
-    rc_reason: Option<String>,
+    pub(crate) rc_decision: Option<String>,
+    pub(crate) rc_duplicate_of: Option<i64>,
+    pub(crate) rc_body: Option<String>,
+    pub(crate) rc_reason: Option<String>,
+}
+
+/// Achado de um review anterior que sumiu neste (selo "corrigido").
+#[derive(Serialize)]
+pub struct ResolvedFinding {
+    #[serde(flatten)]
+    finding: FindingView,
+    from_run_id: String,
+    from_started_at: String,
 }
 
 #[derive(Serialize)]
 pub struct RunView {
-    id: String,
+    pub(crate) id: String,
     /// Nulo no review de branch local (`repo_slug` + `branch`).
-    pr_id: Option<i64>,
-    repo_slug: Option<String>,
-    branch: Option<String>,
-    status: String,
-    stage: Option<String>,
-    audit_status: Option<String>,
+    pub(crate) pr_id: Option<i64>,
+    pub(crate) repo_slug: Option<String>,
+    pub(crate) branch: Option<String>,
+    pub(crate) status: String,
+    pub(crate) stage: Option<String>,
+    pub(crate) audit_status: Option<String>,
     /// Análise de complexidade (Haiku): running, completed, failed ou cancelled.
-    quality_status: Option<String>,
-    card_key: Option<String>,
-    started_at: String,
-    finished_at: Option<String>,
-    cost_usd: Option<f64>,
-    error: Option<String>,
-    warning: Option<String>,
-    browser_status: Option<String>,
-    browser_note: Option<String>,
+    pub(crate) quality_status: Option<String>,
+    pub(crate) card_key: Option<String>,
+    pub(crate) started_at: String,
+    pub(crate) finished_at: Option<String>,
+    pub(crate) cost_usd: Option<f64>,
+    pub(crate) error: Option<String>,
+    pub(crate) warning: Option<String>,
     /// PR que precisa de checkout para o teste no navegador rodar, e o rótulo `repo#id`.
-    browser_checkout_pr_id: Option<i64>,
-    browser_checkout_label: Option<String>,
     /// Pedido de mudanças: running, completed, failed, cancelled, not_needed ou nulo (não se aplica).
-    rc_status: Option<String>,
-    rc_summary: Option<String>,
+    pub(crate) rc_status: Option<String>,
+    pub(crate) rc_summary: Option<String>,
     /// Link do review enviado ao GitHub.
-    rc_sent_url: Option<String>,
-    run_dir: String,
-    findings: Vec<FindingView>,
-    browser_tests: Vec<BrowserTestView>,
-    log: Vec<String>,
+    pub(crate) rc_sent_url: Option<String>,
+    pub(crate) run_dir: String,
+    pub(crate) findings: Vec<FindingView>,
+    /// Achados de reviews anteriores que este não repete, com o código em outro commit.
+    pub(crate) resolved: Vec<ResolvedFinding>,
+    pub(crate) log: Vec<String>,
     /// Etapas com hora de início e fim (vazio nas execuções anteriores à migration 0012).
-    steps: Vec<review::usage::StepView>,
+    pub(crate) steps: Vec<review::usage::StepView>,
     /// Chamadas ao Claude, com modelo, custo e duração.
-    calls: Vec<review::usage::CallView>,
-}
-
-#[derive(Serialize)]
-pub struct BrowserTestView {
-    seq: i64,
-    title: Option<String>,
-    url: Option<String>,
-    preconditions: Option<String>,
-    actions: Vec<String>,
-    expected: Option<String>,
-    observed: Option<String>,
-    evidence: Option<String>,
-    status: String,
-    finding_ref: Option<String>,
+    pub(crate) calls: Vec<review::usage::CallView>,
+    /// Critérios do card com a evidência (`card-check.json`); nulo se a etapa não rodou.
+    pub(crate) card_check: Option<review::card_check::CardCheck>,
+    /// O que o PR fez contra o que foi pedido (`delivery.json`); nulo se a etapa não rodou.
+    pub(crate) delivery: Option<review::delivery::Delivery>,
+    /// Achados que valem, do maior risco para o menor.
+    pub(crate) risks: Vec<review::delivery::Risk>,
+    /// O relato e a tabela de achados em Markdown, para copiar.
+    pub(crate) delivery_text: Option<String>,
 }
 
 #[tauri::command]
@@ -483,60 +617,18 @@ pub fn review_get(state: State<'_, AppState>, run_id: String) -> AppResult<RunVi
     run_view(&*state.conn()?, &run_id)
 }
 
-/// Execução com os achados, os testes do navegador e o fim do log (painel e modo terminal).
-pub fn run_view(conn: &Connection, run_id: &str) -> AppResult<RunView> {
-    let mut run = conn.query_row(
-        "SELECT rr.id, rr.pr_id, rr.status, rr.stage, rr.audit_status, rr.card_key, rr.started_at, rr.finished_at,
-                rr.cost_usd, rr.error, rr.run_dir, rr.warning, rr.browser_status, rr.browser_note,
-                rr.browser_checkout_pr_id, cr.slug || '#' || cp.bb_id, rr.quality_status, rr.repo_slug, rr.branch,
-                rr.rc_status, rr.rc_summary, rr.rc_sent_url
-         FROM review_runs rr
-         LEFT JOIN pull_requests cp ON cp.id = rr.browser_checkout_pr_id
-         LEFT JOIN repositories cr ON cr.id = cp.repository_id
-         WHERE rr.id = ?1",
-        [run_id],
-        |r| {
-            Ok(RunView {
-                id: r.get(0)?,
-                pr_id: r.get(1)?,
-                status: r.get(2)?,
-                stage: r.get(3)?,
-                audit_status: r.get(4)?,
-                card_key: r.get(5)?,
-                started_at: r.get(6)?,
-                finished_at: r.get(7)?,
-                cost_usd: r.get(8)?,
-                error: r.get(9)?,
-                run_dir: r.get(10)?,
-                warning: r.get(11)?,
-                browser_status: r.get(12)?,
-                browser_note: r.get(13)?,
-                browser_checkout_pr_id: r.get(14)?,
-                browser_checkout_label: r.get(15)?,
-                quality_status: r.get(16)?,
-                repo_slug: r.get(17)?,
-                branch: r.get(18)?,
-                rc_status: r.get(19)?,
-                rc_summary: r.get(20)?,
-                rc_sent_url: r.get(21)?,
-                findings: vec![],
-                browser_tests: vec![],
-                log: vec![],
-                steps: vec![],
-                calls: vec![],
-            })
-        },
-    )?;
+/// Achados de uma execução (ou só o `seq` pedido), na ordem em que foram gravados.
+fn findings_of(conn: &Connection, run_id: &str, seq: Option<i64>) -> AppResult<Vec<FindingView>> {
     let mut stmt = conn.prepare(
         "SELECT seq, project, kind, severity, severity_reason, impact, file, line, title, description, steps_json,
                 pattern_ref, confidence, markdown, validation, reject_reason, in_diff, audit_decision,
                 audit_new_severity, audit_rationale, category, evidence, suggestion,
                 end_line, existing_code, improved_code, score, score_why, importance,
                 rc_decision, rc_duplicate_of, rc_body, rc_reason
-         FROM findings WHERE run_id = ?1 ORDER BY seq",
+         FROM findings WHERE run_id = ?1 AND (?2 IS NULL OR seq = ?2) ORDER BY seq",
     )?;
-    run.findings = stmt
-        .query_map([run_id], |r| {
+    let rows = stmt
+        .query_map(rusqlite::params![run_id, seq], |r| {
             let steps: String = r.get(10)?;
             Ok(FindingView {
                 seq: r.get(0)?,
@@ -575,27 +667,62 @@ pub fn run_view(conn: &Connection, run_id: &str) -> AppResult<RunView> {
             })
         })?
         .collect::<Result<_, _>>()?;
-    let mut stmt = conn.prepare(
-        "SELECT seq, title, url, preconditions, actions_json, expected, observed, evidence, status, finding_ref
-         FROM browser_tests WHERE run_id = ?1 ORDER BY seq",
-    )?;
-    run.browser_tests = stmt
-        .query_map([run_id], |r| {
-            let actions: String = r.get(4)?;
-            Ok(BrowserTestView {
-                seq: r.get(0)?,
-                title: r.get(1)?,
-                url: r.get(2)?,
-                preconditions: r.get(3)?,
-                actions: serde_json::from_str(&actions).unwrap_or_default(),
-                expected: r.get(5)?,
-                observed: r.get(6)?,
-                evidence: r.get(7)?,
-                status: r.get(8)?,
-                finding_ref: r.get(9)?,
+    Ok(rows)
+}
+
+/// Execução com os achados e o fim do log (painel e modo terminal).
+pub fn run_view(conn: &Connection, run_id: &str) -> AppResult<RunView> {
+    let mut run = conn.query_row(
+        "SELECT rr.id, rr.pr_id, rr.status, rr.stage, rr.audit_status, rr.card_key, rr.started_at, rr.finished_at,
+                rr.cost_usd, rr.error, rr.run_dir, rr.warning, rr.quality_status, rr.repo_slug, rr.branch,
+                rr.rc_status, rr.rc_summary, rr.rc_sent_url
+         FROM review_runs rr
+         WHERE rr.id = ?1",
+        [run_id],
+        |r| {
+            Ok(RunView {
+                id: r.get(0)?,
+                pr_id: r.get(1)?,
+                status: r.get(2)?,
+                stage: r.get(3)?,
+                audit_status: r.get(4)?,
+                card_key: r.get(5)?,
+                started_at: r.get(6)?,
+                finished_at: r.get(7)?,
+                cost_usd: r.get(8)?,
+                error: r.get(9)?,
+                run_dir: r.get(10)?,
+                warning: r.get(11)?,
+                quality_status: r.get(12)?,
+                repo_slug: r.get(13)?,
+                branch: r.get(14)?,
+                rc_status: r.get(15)?,
+                rc_summary: r.get(16)?,
+                rc_sent_url: r.get(17)?,
+                findings: vec![],
+                resolved: vec![],
+                log: vec![],
+                steps: vec![],
+                calls: vec![],
+                card_check: None,
+                delivery: None,
+                risks: vec![],
+                delivery_text: None,
             })
-        })?
-        .collect::<Result<_, _>>()?;
+        },
+    )?;
+    run.card_check = review::card_check::load(Path::new(&run.run_dir));
+    run.findings = findings_of(conn, run_id, None)?;
+    run.delivery = review::delivery::load(Path::new(&run.run_dir));
+    run.risks = review::delivery::risks(&run.findings);
+    run.delivery_text = review::delivery::markdown(run.delivery.as_ref(), &run.risks);
+    run.resolved = review::resolved::for_run(conn, run_id)?
+        .into_iter()
+        .filter_map(|x| {
+            let finding = findings_of(conn, &x.run_id, Some(x.seq)).ok()?.into_iter().next()?;
+            Some(ResolvedFinding { finding, from_run_id: x.run_id, from_started_at: x.started_at })
+        })
+        .collect();
     let log = std::fs::read_to_string(std::path::Path::new(&run.run_dir).join("run.log")).unwrap_or_default();
     run.log = log.lines().rev().take(400).map(str::to_owned).collect::<Vec<_>>().into_iter().rev().collect();
     // execução antiga: as chamadas vêm dos *.result.json na primeira leitura
@@ -607,31 +734,7 @@ pub fn run_view(conn: &Connection, run_id: &str) -> AppResult<RunView> {
     Ok(run)
 }
 
-// ---------------- Ambientes de teste e checkout ----------------
-
-#[tauri::command]
-pub fn test_apps_get(state: State<'_, AppState>) -> AppResult<Vec<crate::testenv::TestAppView>> {
-    crate::testenv::views(&*state.conn()?, state.secrets.as_ref())
-}
-
-/// Salva a lista de ambientes; `password` (se vier) vai para o cofre do ambiente `app.id`.
-#[tauri::command]
-pub fn test_app_save(
-    state: State<'_, AppState>,
-    apps: Vec<crate::testenv::TestApp>,
-    password_for: Option<String>,
-    password: Option<String>,
-) -> AppResult<Vec<crate::testenv::TestAppView>> {
-    let conn = state.conn()?;
-    crate::testenv::save_all(&conn, &apps)?;
-    if let (Some(id), Some(pw)) = (password_for, password.filter(|p| !p.is_empty())) {
-        if !apps.iter().any(|a| a.id == id) {
-            return Err(AppError::Invalid(format!("ambiente {id} não existe")));
-        }
-        state.secrets.set(&secrets::test_password_account(&id), &pw)?;
-    }
-    crate::testenv::views(&conn, state.secrets.as_ref())
-}
+// ---------------- Checkout ----------------
 
 #[derive(Serialize)]
 pub struct CheckoutResult {
@@ -830,10 +933,7 @@ pub struct ProjectView {
 pub async fn local_branches(state: State<'_, AppState>) -> AppResult<Vec<ProjectView>> {
     let (root, hidden) = {
         let conn = state.conn()?;
-        let hidden: Vec<String> = db::get_setting(&conn, "branches.hidden")?
-            .and_then(|v| serde_json::from_value(v).ok())
-            .unwrap_or_default();
-        (review::repos_root(&conn)?, hidden)
+        (review::repos_root(&conn)?, crate::branches::hidden(&conn)?)
     };
     let projects = crate::branches::list(&root, &hidden).await?;
     let conn = state.conn()?;
@@ -904,9 +1004,39 @@ pub async fn review_start_branch(app: tauri::AppHandle, repo_slug: String, branc
     review::start_branch(review::Host::App(app), repo_slug, branch).await
 }
 
+/// "Revisar" em Minhas branches: a branch e os outros repositórios da mesma task (`review::task`).
+#[tauri::command]
+pub async fn review_start_branch_task(
+    app: tauri::AppHandle,
+    repo_slug: String,
+    branch: String,
+) -> AppResult<review::task::TaskStart> {
+    review::task::start_branch(review::Host::App(app), repo_slug, branch).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lista_traz_o_pr_do_outro_lado() {
+        let conn = db::open_in_memory().unwrap();
+        conn.execute_batch(
+            "INSERT INTO repositories (id, workspace, slug) VALUES (1, 'w', 'acme-front'), (2, 'w', 'acme-back');
+             INSERT INTO pull_requests (id, repository_id, bb_id, title, url, author_uuid, source_branch, dest_branch,
+               source_sha, dest_sha, state, created_on, updated_on, category) VALUES
+             (1, 1, 10, 'PROJ-7 tela', 'uf', 'a', 'feature/login', 'dev', 's', 'd', 'OPEN', 'c', '2026-11-03', 'review_requested'),
+             (2, 2, 20, 'api', 'ub', 'a', 'PROJ-7', 'dev', 's', 'd', 'OPEN', 'c', '2026-11-02', 'authored'),
+             (3, 2, 21, 'outra', 'ub2', 'a', 'PROJ-9', 'dev', 's', 'd', 'OPEN', 'c', '2026-11-01', 'review_requested');",
+        )
+        .unwrap();
+        let list = pr_list(&conn).unwrap();
+        let peer = |id: i64| list.prs.iter().find(|p| p.id == id).unwrap().peer.as_ref().map(|q| (q.id, q.review_requested));
+        // o front sem o nome do card na branch acha o back pela chave do título, e vice-versa
+        assert_eq!(peer(1), Some((2, false)));
+        assert_eq!(peer(2), Some((1, true)));
+        assert_eq!(peer(3), None);
+    }
 
     #[test]
     fn run_view_traz_etapas_e_chamadas() {

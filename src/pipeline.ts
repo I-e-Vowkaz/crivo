@@ -1,6 +1,6 @@
 // Pipeline do review em diagrama: cada agente aceso (rodou), apagado (não rodou, por regra ou
 // porque a etapa anterior parou), em andamento ou em laranja (falhou), a partir do que a execução
-// gravou: status, quality_status, audit_status, browser_status e as chamadas ao Claude.
+// gravou: status, quality_status, audit_status, rc_status e as chamadas ao Claude.
 
 import type { Run, RunCall } from "./api";
 
@@ -21,6 +21,24 @@ const stageIs = (run: Run, word: string) => run.status === "running" && (run.sta
 /** Status de etapa ('running') que ficou gravado numa execução que já terminou (cancelada,
  * falhou no meio ou o app fechou): a etapa foi interrompida. */
 const live = (run: Run, status: string | null) => (status === "running" && run.status !== "running" ? "interrupted" : status);
+
+/** Etapa → palavra da faixa e frase da peneira. O pedido de mudanças vem antes: a etapa dele também diz "validando". */
+const SCENES: [part: string, word: string, text: string][] = [
+  ["pedido de mudanças", "検討中", "Sonnet decidindo o que vale pedir no PR..."],
+  ["validando", "確認中", "Conferindo se cada achado existe mesmo na linha..."],
+  ["Haiku procurando", "探索中", "Haiku catando o que dá para melhorar..."],
+  ["nota às melhorias", "採点中", "O juiz está dando nota às melhorias..."],
+  ["Opus auditando", "監査中", "Opus passando os bugs na malha fina..."],
+  ["critérios do card", "照合中", "Conferindo o que o card pediu..."],
+  ["relatando a entrega", "報告中", "Escrevendo o relato da entrega..."],
+];
+
+/** O que a peneira mostra na etapa atual; sem texto, ela usa as próprias mensagens. */
+export function sceneStage(stage: string | null, held: number): { word?: string; text?: string } {
+  const found = SCENES.find(([part]) => stage?.includes(part));
+  if (!found) return {};
+  return { word: found[1], text: held ? `${found[2]} ${held} achado(s) na malha.` : found[2] };
+}
 
 export function pipelineNodes(run: Run): PipeNode[] {
   const bugs = run.findings.filter((f) => f.kind !== "melhoria");
@@ -113,7 +131,52 @@ export function pipelineNodes(run: Run): PipeNode[] {
                   : "não rodou",
   };
 
-  const nodes = [sonnet, validation, haiku, judge, opus];
+  const cardCall = callOf(run, "card-check-sonnet");
+  const met = run.card_check?.criteria.filter((c) => c.status === "atendido").length ?? 0;
+  // a execução parou no meio da etapa (cancelada ou o app fechou) sem gravar o card-check.json
+  const cardCut = run.status !== "running" && !run.card_check && !cardCall && (run.stage ?? "").includes("critérios do card");
+  const card: PipeNode = {
+    key: "card",
+    name: "Critérios",
+    state: stageIs(run, "critérios do card")
+      ? "run"
+      : run.card_check?.status === "failed" || cardCut
+        ? "fail"
+        : (callState(cardCall) ?? (run.card_check ? "on" : "off")),
+    detail: stageIs(run, "critérios do card")
+      ? "conferindo…"
+      : cardCall && cardCall.status !== "completed"
+        ? callText(cardCall)
+        : run.card_check?.status === "failed"
+          ? "falhou"
+          : cardCut
+            ? "interrompido"
+            : run.card_check
+              ? `${met} de ${run.card_check.criteria.length} atendido(s)`
+              : run.card_key
+                ? "não rodou"
+                : "sem card",
+  };
+
+  const reportCall = callOf(run, "delivery-sonnet");
+  const asked = run.delivery?.comparison ?? [];
+  const reporting = stageIs(run, "relatando a entrega");
+  const report: PipeNode = {
+    key: "delivery",
+    name: "Entrega",
+    state: reporting ? "run" : run.delivery?.status === "failed" ? "fail" : (callState(reportCall) ?? "off"),
+    detail: reporting
+      ? "relatando…"
+      : reportCall && reportCall.status !== "completed"
+        ? callText(reportCall)
+        : run.delivery?.status === "failed"
+          ? "falhou"
+          : run.delivery
+            ? `${asked.filter((i) => i.status === "entregue").length} de ${asked.length} entregue(s)`
+            : "não rodou",
+  };
+
+  const nodes = [sonnet, validation, haiku, judge, opus, card, report];
   // pedido de mudanças: só em PR do GitHub (nulo quando não se aplica)
   const r = stageIs(run, "pedido de mudanças") ? "running" : live(run, run.rc_status);
   if (r) {
@@ -133,27 +196,6 @@ export function pipelineNodes(run: Run): PipeNode[] {
                 ? "interrompido"
                 : r === "not_needed"
                   ? "nada a pedir"
-                  : "cancelado",
-    });
-  }
-  const b = live(run, run.browser_status);
-  if (b) {
-    const ok = run.browser_tests.filter((t) => t.status === "aprovado").length;
-    nodes.push({
-      key: "browser",
-      name: "Navegador",
-      state: b === "running" ? "run" : b === "completed" ? "on" : b === "failed" || b === "interrupted" ? "fail" : "off",
-      detail:
-        b === "running"
-          ? "testando…"
-          : b === "completed"
-            ? `${ok} de ${run.browser_tests.length} aprovado(s)`
-            : b === "blocked"
-              ? "bloqueado"
-              : b === "failed"
-                ? "falhou"
-                : b === "interrupted"
-                  ? "interrompido"
                   : "cancelado",
     });
   }

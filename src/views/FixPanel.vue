@@ -2,10 +2,11 @@
 import { computed, nextTick, onMounted, onUnmounted, ref } from "vue";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
-import { marked } from "marked";
-import DOMPurify from "dompurify";
+import { renderMd } from "../markdown";
+import { useLive } from "../live";
 import { api, errorText, events, formatDate, type FixComment, type FixSession, type Pr } from "../api";
 import DiffView from "./DiffView.vue";
+import SieveScene from "./SieveScene.vue";
 import { panelWide, togglePanelWide } from "../panelWide";
 
 /** Meus PRs (`pr`: comentários dos revisores) ou Minhas branches (`branch`: achados do review). */
@@ -29,7 +30,7 @@ const chatIds = ref<number[]>([]);
 const confirmRestart = ref("");
 const approving = ref<number | null>(null);
 const copied = ref("");
-const unlisten: (() => void)[] = [];
+const live = useLive();
 
 async function load() {
   // rola a conversa aberta até o fim quando ela ganha mensagem ou muda de status
@@ -56,6 +57,7 @@ const busy = computed(() => !!fix.value?.busy);
 /** Correção rodando pelo terminal (`comments`): os eventos não chegam de outro processo, então relê. */
 let terminalTimer: ReturnType<typeof setInterval> | undefined;
 function watchTerminal() {
+  if (live.gone()) return;
   if (fix.value?.terminal && !terminalTimer) terminalTimer = setInterval(load, 3_000);
   if (!fix.value?.terminal && terminalTimer) {
     clearInterval(terminalTimer);
@@ -71,6 +73,12 @@ const resolved = (c: FixComment) => c.status === "applied" || c.status === "nao_
 /** Não analisado ('new') não bloqueia o commit: o usuário escolhe quais comentários tratar. */
 const unresolved = computed(() => comments.value.filter((c) => !resolved(c) && c.status !== "new"));
 const notAnalyzed = computed(() => comments.value.filter((c) => c.status === "new"));
+/** Conserto só com um item em análise (buscar comentários não conta); erro nunca ganha arte. */
+const scene = computed(() => {
+  if (!fix.value || fix.value.error || error.value) return null;
+  if (fix.value.status === "pushed") return "delivered";
+  return comments.value.some((c) => c.status === "analyzing") ? "fixing" : null;
+});
 const analyzing = ref(false);
 
 async function analyzeItems(ids: number[]) {
@@ -139,9 +147,6 @@ const sessionBadge = (s: FixSession["status"]) =>
   s === "pushed" || s === "committed" ? "completed" : s === "analyzing" || s === "committing" ? "running" : s === "ready" ? "" : s;
 
 const place = (c: FixComment) => (c.path ? `${c.path}${c.line ? `:${c.line}` : ""}` : "comentário geral");
-
-/** Comentário em Markdown → HTML sanitizado (o texto vem do Bitbucket ou do Claude). */
-const renderMd = (text: string) => DOMPurify.sanitize(marked.parse(text, { async: false, gfm: true, breaks: true }) as string);
 
 function scrollLog() {
   nextTick(() => {
@@ -333,7 +338,8 @@ async function send(text?: string) {
   progress.value = [];
   try {
     await api.fixAsk(c.id, t);
-    drafts.value[c.id] = "";
+    // a sugestão pronta não apaga o que a pessoa estava escrevendo
+    if (text === undefined) drafts.value[c.id] = "";
     nextTick(autosize);
     await load();
     scrollToBottom();
@@ -351,14 +357,11 @@ const chatSuggestions = computed(() => {
   return ["Explique de novo"];
 });
 
-/** O terminal não manda eventos para o app: relê ao voltar para a janela. */
-const onFocus = () => load();
-
-onMounted(async () => {
-  await load();
-  window.addEventListener("focus", onFocus);
-  unlisten.push(
-    await events.onFixUpdate((e) => {
+onMounted(() => {
+  // o terminal não manda eventos para o app: relê ao voltar para a janela
+  live.focus(load);
+  live.on(
+    events.onFixUpdate((e) => {
       const mine = props.pr ? e.pr_id === props.pr.id : e.repo_slug === props.branch?.slug && e.branch === props.branch?.name;
       if (!mine) return;
       if (e.line) {
@@ -371,11 +374,10 @@ onMounted(async () => {
       }
     }),
   );
+  load();
 });
 onUnmounted(() => {
-  unlisten.forEach((u) => u());
   if (terminalTimer) clearInterval(terminalTimer);
-  window.removeEventListener("focus", onFocus);
 });
 </script>
 
@@ -465,6 +467,8 @@ onUnmounted(() => {
           </div>
         </div>
         <p v-if="fix.error" class="msg error">{{ fix.error }}</p>
+        <!-- v-if da aba: escondido, o canvas não tem tamanho e a animação rodaria à toa -->
+        <SieveScene v-if="scene && view === 'list'" :scene="scene" />
         <p v-if="fix.status === 'pushed' && isPr" class="msg ok">
           Enviado para origin/{{ branchName }} em {{ formatDate(fix.pushed_at) }}:
           <code>{{ fix.commit_sha?.slice(0, 10) }}</code> {{ fix.commit_subject }}. O seu clone local continua no commit

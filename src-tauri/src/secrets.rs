@@ -36,17 +36,16 @@ impl SecretKind {
     }
 }
 
-/// Cofre por conta (`bitbucket-token`, `test-acme-password`...).
+/// Cofre por conta (`bitbucket-token`, `webhook-secret`...).
 pub trait SecretStore: Send + Sync {
     fn set(&self, account: &str, value: &str) -> AppResult<()>;
     fn get(&self, account: &str) -> AppResult<Option<String>>;
     /// Apagar o que não existe não é erro.
     fn delete(&self, account: &str) -> AppResult<()>;
-}
-
-/// Conta da senha de login de um ambiente de teste.
-pub fn test_password_account(app_id: &str) -> String {
-    format!("test-{app_id}-password")
+    /// Há um cofre nesta máquina? Um servidor sem Secret Service não tem.
+    fn available(&self) -> bool {
+        true
+    }
 }
 
 /// Cofre real do sistema.
@@ -80,6 +79,134 @@ impl SecretStore for KeyringStore {
             Err(e) => Err(AppError::Secret(e.to_string())),
         }
     }
+    fn available(&self) -> bool {
+        Self::status().is_ok()
+    }
+}
+
+type EnvLookup = Box<dyn Fn(&str) -> Option<String> + Send + Sync>;
+
+/// Cofre do modo terminal (`serve`, `-p`, `review-open`...): antes do keyring, lê o segredo de
+/// uma credencial do systemd, de um arquivo ou de uma variável de ambiente, para rodar numa
+/// máquina sem sessão e sem Secret Service. Ordem de `get`:
+/// 1. `$CREDENTIALS_DIRECTORY/<conta>` (`LoadCredential=` do systemd; sem checagem de modo);
+/// 2. arquivo indicado por `CRIVO_SECRET_<CONTA>_FILE` (regular, sem leitura para grupo/outros);
+/// 3. variável `CRIVO_SECRET_<CONTA>`;
+/// 4. keyring.
+/// Valor vazio conta como ausente. `set` e `delete` só mexem no keyring.
+pub struct EnvFileStore {
+    inner: Box<dyn SecretStore>,
+    env: EnvLookup,
+}
+
+impl EnvFileStore {
+    pub fn new() -> Self {
+        Self::with_inner(Box::new(KeyringStore), Box::new(|k| std::env::var(k).ok()))
+    }
+
+    /// Para testes: cofre e leitura do ambiente injetados.
+    pub fn with_inner(inner: Box<dyn SecretStore>, env: EnvLookup) -> Self {
+        Self { inner, env }
+    }
+
+    /// Valor de uma fonte: vazio vira `None`; inválido é erro que nomeia a origem, nunca o valor.
+    fn clean(raw: &str, origin: &str) -> AppResult<Option<String>> {
+        if raw.trim().is_empty() {
+            return Ok(None);
+        }
+        normalize_secret(raw)
+            .map(Some)
+            .map_err(|e| AppError::Invalid(format!("segredo inválido em {origin}: {e}")))
+    }
+
+    fn read_file(path: &std::path::Path, check_mode: bool, origin: &str) -> AppResult<Option<String>> {
+        let shown = path.display();
+        let meta = std::fs::metadata(path)
+            .map_err(|e| AppError::Invalid(format!("não consegui ler {shown} ({origin}): {e}")))?;
+        if !meta.is_file() {
+            return Err(AppError::Invalid(format!("{shown} ({origin}) não é um arquivo comum")));
+        }
+        #[cfg(unix)]
+        if check_mode {
+            use std::os::unix::fs::PermissionsExt;
+            if meta.permissions().mode() & 0o077 != 0 {
+                return Err(AppError::Invalid(format!(
+                    "{shown} ({origin}) pode ser lido por outros usuários; restrinja com: chmod 600 {shown}"
+                )));
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = check_mode;
+        let raw = std::fs::read_to_string(path)
+            .map_err(|e| AppError::Invalid(format!("não consegui ler {shown} ({origin}): {e}")))?;
+        Self::clean(&raw, &format!("{shown} ({origin})"))
+    }
+
+    /// Fontes 1 a 3. `Ok(None)`: nenhuma tem valor.
+    fn from_env_or_files(&self, account: &str) -> AppResult<Option<String>> {
+        if let Some(dir) = (self.env)("CREDENTIALS_DIRECTORY").filter(|d| !d.is_empty()) {
+            let valid = !account.is_empty() && !account.contains('/') && account != "." && account != "..";
+            let path = std::path::Path::new(&dir).join(account);
+            if valid && path.exists() {
+                if let Some(v) = Self::read_file(&path, false, "credencial do systemd")? {
+                    return Ok(Some(v));
+                }
+            }
+        }
+        let base = env_var_name(account);
+        let file_var = format!("{base}_FILE");
+        if let Some(path) = (self.env)(&file_var).filter(|p| !p.is_empty()) {
+            if let Some(v) = Self::read_file(std::path::Path::new(&path), true, &file_var)? {
+                return Ok(Some(v));
+            }
+        }
+        if let Some(raw) = (self.env)(&base) {
+            if let Some(v) = Self::clean(&raw, &format!("a variável {base}"))? {
+                return Ok(Some(v));
+            }
+        }
+        Ok(None)
+    }
+}
+
+impl Default for EnvFileStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SecretStore for EnvFileStore {
+    fn set(&self, account: &str, value: &str) -> AppResult<()> {
+        self.inner.set(account, value)
+    }
+    fn get(&self, account: &str) -> AppResult<Option<String>> {
+        if let Some(v) = self.from_env_or_files(account)? {
+            return Ok(Some(v));
+        }
+        self.inner.get(account).map_err(|e| match e {
+            AppError::Secret(m) => AppError::Secret(format!(
+                "{m}. Sem cofre do sistema, informe o segredo por CRIVO_SECRET_{n}_FILE (caminho de um arquivo \
+                 com modo 600), por CRIVO_SECRET_{n} ou por uma credencial do systemd chamada {account:?} (LoadCredential=)",
+                n = account_suffix(account)
+            )),
+            other => other,
+        })
+    }
+    fn delete(&self, account: &str) -> AppResult<()> {
+        self.inner.delete(account)
+    }
+    fn available(&self) -> bool {
+        self.inner.available()
+    }
+}
+
+fn account_suffix(account: &str) -> String {
+    account.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_uppercase() } else { '_' }).collect()
+}
+
+/// Nome da variável: `bitbucket-token` vira `CRIVO_SECRET_BITBUCKET_TOKEN`.
+pub fn env_var_name(account: &str) -> String {
+    format!("CRIVO_SECRET_{}", account_suffix(account))
 }
 
 /// Cofre em memória, para testes.
@@ -123,6 +250,11 @@ pub fn normalize_secret(raw: &str) -> AppResult<String> {
 pub fn save(conn: &Connection, store: &dyn SecretStore, kind: SecretKind, raw: &str) -> AppResult<()> {
     let value = normalize_secret(raw)?;
     store.set(&kind.account(), &value)?;
+    register(conn, kind)
+}
+
+/// Só a referência no SQLite: o segredo já está no cofre ou vem do ambiente.
+pub fn register(conn: &Connection, kind: SecretKind) -> AppResult<()> {
     conn.execute(
         "INSERT INTO credentials (kind, keyring_service, keyring_account) VALUES (?1, ?2, ?3)
          ON CONFLICT (kind) DO UPDATE SET keyring_service = excluded.keyring_service,
@@ -237,5 +369,153 @@ mod tests {
         assert_eq!(store.get(kind).unwrap().as_deref(), Some("teste-keyring-real-123"));
         store.delete(kind).unwrap();
         assert_eq!(store.get(kind).unwrap(), None);
+    }
+
+    // ---- EnvFileStore ----
+
+    use std::collections::HashMap;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::{Path, PathBuf};
+
+    /// Cofre que sempre falha, como o Secret Service ausente.
+    struct BrokenStore;
+    impl SecretStore for BrokenStore {
+        fn set(&self, _: &str, _: &str) -> AppResult<()> {
+            Err(AppError::Secret("sem Secret Service".into()))
+        }
+        fn get(&self, _: &str) -> AppResult<Option<String>> {
+            Err(AppError::Secret("sem Secret Service".into()))
+        }
+        fn delete(&self, _: &str) -> AppResult<()> {
+            Err(AppError::Secret("sem Secret Service".into()))
+        }
+    }
+
+    fn tmp(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("crivo-secrets-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn write(dir: &Path, name: &str, content: &str, mode: u32) -> PathBuf {
+        let p = dir.join(name);
+        std::fs::write(&p, content).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(mode)).unwrap();
+        p
+    }
+
+    fn store(inner: Box<dyn SecretStore>, vars: &[(&str, &str)]) -> EnvFileStore {
+        let m: HashMap<String, String> = vars.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        EnvFileStore::with_inner(inner, Box::new(move |k| m.get(k).cloned()))
+    }
+
+    fn memory(account: &str, v: &str) -> Box<dyn SecretStore> {
+        let m = MemoryStore::default();
+        m.set(account, v).unwrap();
+        Box::new(m)
+    }
+
+    #[test]
+    fn nome_da_variavel_vem_da_conta() {
+        assert_eq!(env_var_name("bitbucket-token"), "CRIVO_SECRET_BITBUCKET_TOKEN");
+        assert_eq!(env_var_name("webhook-secret"), "CRIVO_SECRET_WEBHOOK_SECRET");
+        assert_eq!(env_var_name("test-app.1-password"), "CRIVO_SECRET_TEST_APP_1_PASSWORD");
+    }
+
+    #[test]
+    fn ordem_credencial_do_systemd_arquivo_variavel_cofre() {
+        let d = tmp("ordem");
+        let cred = tmp("ordem-cred");
+        write(&cred, "webhook-secret", "do-systemd\n", 0o644);
+        let f = write(&d, "s", "do-arquivo\n", 0o600);
+        let vars = [
+            ("CREDENTIALS_DIRECTORY", cred.to_str().unwrap()),
+            ("CRIVO_SECRET_WEBHOOK_SECRET_FILE", f.to_str().unwrap()),
+            ("CRIVO_SECRET_WEBHOOK_SECRET", "da-variavel"),
+        ];
+        let s = store(memory("webhook-secret", "do-cofre"), &vars);
+        assert_eq!(s.get("webhook-secret").unwrap().as_deref(), Some("do-systemd"));
+
+        // sem a credencial do systemd: o arquivo
+        let s = store(memory("webhook-secret", "do-cofre"), &vars[1..]);
+        assert_eq!(s.get("webhook-secret").unwrap().as_deref(), Some("do-arquivo"));
+        // sem o arquivo: a variável
+        let s = store(memory("webhook-secret", "do-cofre"), &vars[2..]);
+        assert_eq!(s.get("webhook-secret").unwrap().as_deref(), Some("da-variavel"));
+        // sem nada: o cofre
+        let s = store(memory("webhook-secret", "do-cofre"), &[]);
+        assert_eq!(s.get("webhook-secret").unwrap().as_deref(), Some("do-cofre"));
+        // diretório de credenciais sem o arquivo desta conta: segue a cadeia
+        let s = store(memory("bitbucket-token", "do-cofre"), &[("CREDENTIALS_DIRECTORY", cred.to_str().unwrap())]);
+        assert_eq!(s.get("bitbucket-token").unwrap().as_deref(), Some("do-cofre"));
+    }
+
+    #[test]
+    fn aparar_e_vazio_cai_para_o_proximo() {
+        let d = tmp("vazio");
+        let f = write(&d, "s", " \n", 0o600);
+        let s = store(
+            Box::new(MemoryStore::default()),
+            &[("CRIVO_SECRET_BITBUCKET_TOKEN_FILE", f.to_str().unwrap()), ("CRIVO_SECRET_BITBUCKET_TOKEN", "  tok-123 \n")],
+        );
+        assert_eq!(s.get("bitbucket-token").unwrap().as_deref(), Some("tok-123"));
+        let s = store(Box::new(MemoryStore::default()), &[("CRIVO_SECRET_BITBUCKET_TOKEN", "")]);
+        assert_eq!(s.get("bitbucket-token").unwrap(), None);
+    }
+
+    #[test]
+    fn arquivo_legivel_por_grupo_ou_outros_e_recusado() {
+        let d = tmp("modo");
+        let f = write(&d, "s", "segredo-xyz", 0o644);
+        let s = store(Box::new(MemoryStore::default()), &[("CRIVO_SECRET_WEBHOOK_SECRET_FILE", f.to_str().unwrap())]);
+        let e = s.get("webhook-secret").unwrap_err().to_string();
+        assert!(e.contains(f.to_str().unwrap()) && e.contains("chmod 600"), "{e}");
+        assert!(!e.contains("segredo-xyz"));
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(s.get("webhook-secret").unwrap().as_deref(), Some("segredo-xyz"));
+    }
+
+    #[test]
+    fn caminho_ilegivel_ou_nao_regular_e_erro() {
+        let d = tmp("ilegivel");
+        let s = store(
+            Box::new(MemoryStore::default()),
+            &[("CRIVO_SECRET_WEBHOOK_SECRET_FILE", d.join("nao-existe").to_str().unwrap())],
+        );
+        let e = s.get("webhook-secret").unwrap_err().to_string();
+        assert!(e.contains("CRIVO_SECRET_WEBHOOK_SECRET_FILE") && e.contains("nao-existe"), "{e}");
+        // diretório não é arquivo regular
+        let s = store(Box::new(MemoryStore::default()), &[("CRIVO_SECRET_WEBHOOK_SECRET_FILE", d.to_str().unwrap())]);
+        assert!(s.get("webhook-secret").is_err());
+    }
+
+    #[test]
+    fn valor_com_espaco_no_meio_e_erro_sem_mostrar_o_valor() {
+        let s = store(Box::new(MemoryStore::default()), &[("CRIVO_SECRET_BITBUCKET_TOKEN", "parte1 parte2")]);
+        let e = s.get("bitbucket-token").unwrap_err().to_string();
+        assert!(e.contains("CRIVO_SECRET_BITBUCKET_TOKEN"));
+        assert!(!e.contains("parte1") && !e.contains("parte2"), "{e}");
+    }
+
+    #[test]
+    fn falha_do_cofre_e_tolerada_se_achou_antes() {
+        let s = store(Box::new(BrokenStore), &[("CRIVO_SECRET_WEBHOOK_SECRET", "da-variavel")]);
+        assert_eq!(s.get("webhook-secret").unwrap().as_deref(), Some("da-variavel"));
+    }
+
+    #[test]
+    fn nada_achado_e_cofre_com_erro_devolve_o_erro_com_as_opcoes() {
+        let s = store(Box::new(BrokenStore), &[]);
+        let e = s.get("webhook-secret").unwrap_err().to_string();
+        assert!(e.contains("sem Secret Service"), "{e}");
+        assert!(e.contains("CRIVO_SECRET_WEBHOOK_SECRET") && e.contains("_FILE") && e.contains("systemd"), "{e}");
+    }
+
+    #[test]
+    fn set_e_delete_vao_so_para_o_cofre() {
+        let s = store(Box::new(BrokenStore), &[("CRIVO_SECRET_WEBHOOK_SECRET", "x")]);
+        assert!(s.set("webhook-secret", "y").is_err());
+        assert!(s.delete("webhook-secret").is_err());
     }
 }

@@ -6,6 +6,7 @@ import { api, errorText, type DiffSummary, type DiffViewKind, type Finding } fro
 import type { DiffMark } from "../diff";
 import { diffMode, setDiffMode } from "../diffMode";
 import PrDiffFile from "./PrDiffFile.vue";
+import SieveScene from "./SieveScene.vue";
 
 const props = defineProps<{ runId: string; findings: Finding[] }>();
 const emit = defineEmits<{ openFinding: [seq: number] }>();
@@ -14,11 +15,14 @@ const view = ref<DiffViewKind>("reviewed");
 const summaries = ref<Record<DiffViewKind, DiffSummary | null>>({ reviewed: null, current: null });
 const errors = ref<Record<DiffViewKind, string>>({ reviewed: "", current: "" });
 const loading = ref(false);
+/** O diff costuma abrir na hora; a arte só entra se demorar, para a tela não piscar. */
+const slow = ref(false);
 const box = ref<HTMLElement | null>(null);
 const index = ref<HTMLDetailsElement | null>(null);
 
 async function load() {
   loading.value = true;
+  const timer = setTimeout(() => (slow.value = true), 400);
   await Promise.all(
     (["reviewed", "current"] as const).map(async (v) => {
       try {
@@ -30,6 +34,8 @@ async function load() {
       }
     }),
   );
+  clearTimeout(timer);
+  slow.value = false;
   loading.value = false;
 }
 onMounted(load);
@@ -100,7 +106,8 @@ async function jump(i: number) {
       </span>
     </div>
 
-    <p v-if="loading && !summary" class="muted small"><span class="spinner" /> lendo o diff…</p>
+    <SieveScene v-if="slow && !summary" scene="reading" />
+    <p v-else-if="loading && !summary" class="muted small"><span class="spinner" /> lendo o diff…</p>
     <p v-else-if="errors[view]" class="msg error">{{ errors[view] }}</p>
     <p v-else-if="summary?.missing" class="msg warn">{{ summary.missing }}</p>
     <template v-else-if="summary">

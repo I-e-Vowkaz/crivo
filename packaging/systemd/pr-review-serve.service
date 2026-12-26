@@ -1,0 +1,66 @@
+# PR Review Orchestrator: receptor dos webhooks do GitHub e do Bitbucket (`pr-review-orchestrator serve`).
+#
+# Unit de SISTEMA (não do usuário): a porta 80 precisa da capability CAP_NET_BIND_SERVICE, que
+# a unit dá ao processo com AmbientCapabilities, sem rodar como root.
+#
+# Instalar (numa máquina sem usuário logado, sem Secret Service):
+#   1. troque o User= abaixo pelo usuário dono do banco (~/.local/share/com.vowkaz.crivo) e, com
+#      ele, rode `pr-review-orchestrator configure` (ver --help);
+#   2. grave os dois segredos em arquivos do root com modo 600 (uma quebra de linha no fim não atrapalha,
+#      o fim é aparado):
+#        sudo install -d -m 700 /etc/crivo
+#        printf '%s' "$TOKEN_DO_BITBUCKET" | sudo install -m 600 /dev/stdin /etc/crivo/bitbucket-token
+#        printf '%s' "$SEGREDO_DO_WEBHOOK" | sudo install -m 600 /dev/stdin /etc/crivo/webhook-secret
+#      O LoadCredential= abaixo entrega cada um ao serviço em $CREDENTIALS_DIRECTORY, e o app os lê
+#      de lá, sem cofre e sem D-Bus. Alternativa: EnvironmentFile=/etc/crivo/serve.env (modo 600)
+#      com as linhas CRIVO_SECRET_BITBUCKET_TOKEN=... e CRIVO_SECRET_WEBHOOK_SECRET=...
+#      (a credencial do systemd tem prioridade sobre o arquivo, a variável e o cofre);
+#   3. sudo cp pr-review-serve.service /etc/systemd/system/
+#      sudo systemctl daemon-reload
+#      sudo systemctl enable --now pr-review-serve.service
+#      journalctl -u pr-review-serve.service -f
+#
+# Com um usuário que tem sessão e cofre (desktop), o segredo também pode ficar no Secret Service
+# (`pr-review-orchestrator serve --set-secret`); nesse caso remova os LoadCredential= e ponha de
+# volta Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/<uid>/bus.
+#
+# Alternativa sem unit de sistema: dar a permissão ao próprio binário e rodar como o usuário
+# (refazer a cada atualização do pacote, que troca o binário):
+#   sudo setcap cap_net_bind_service=+ep /usr/bin/pr-review-orchestrator
+#   pr-review-orchestrator serve
+# Ou ouvir numa porta acima de 1023 (`serve --port 8080`, ou webhook.port nas configurações),
+# sem permissão nenhuma.
+#
+# Não rode com a janela do app aberta: os dois usariam o mesmo banco, e o serve recusa subir.
+# Com o serve no ar, ele segura o review-open.lock: o review-open do cron sai na hora sem fazer
+# nada. A rodada de recuperação do cron só vale enquanto o serve está parado.
+
+[Unit]
+Description=Crivo: webhooks do GitHub e do Bitbucket (review e resposta a comentário)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# troque pelo usuário dono do banco e do cofre (sem User=, rodaria como root, com outro banco)
+User=CHANGE_ME
+LoadCredential=bitbucket-token:/etc/crivo/bitbucket-token
+LoadCredential=webhook-secret:/etc/crivo/webhook-secret
+# alternativa às duas linhas acima (modo 600):
+#EnvironmentFile=/etc/crivo/serve.env
+ExecStart=/usr/bin/pr-review-orchestrator serve
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+# o SIGTERM vai só para o serve, que cancela os reviews e espera até 30 s os `claude` saírem;
+# o que sobrar leva SIGKILL no fim do TimeoutStopSec
+KillSignal=SIGTERM
+KillMode=mixed
+TimeoutStopSec=60
+# 0 parada normal, 1 erro, 2 uso ou configuração errada (não adianta repetir), 75 trava ocupada
+# (outro serve ou um review-open rodando: tenta de novo depois do RestartSec), 130 sinal
+Restart=on-failure
+RestartSec=10
+SuccessExitStatus=130
+RestartPreventExitStatus=2
+
+[Install]
+WantedBy=multi-user.target

@@ -1,46 +1,95 @@
 <script setup lang="ts">
-import { onMounted, ref } from "vue";
-import { api, errorText, formatDate, jiraSite, normalizeJiraSite, type AppInfo, type BitbucketAccount, type TestApp, type TestAppView } from "../api";
+import { computed, onMounted, ref } from "vue";
+import ClaudeAccount from "./ClaudeAccount.vue";
+import WebhookSettings from "./WebhookSettings.vue";
+import { api, errorText, formatDate, jiraSite, normalizeJiraSite, type AppInfo, type BitbucketAccount, type BitbucketRepo } from "../api";
 
 const info = ref<AppInfo | null>(null);
 const email = ref("");
 const workspace = ref("");
-const repos = ref("");
 const githubRepos = ref("");
 const githubToken = ref("");
 const githubTokenSaved = ref(false);
 const githubAccount = ref("");
 const githubMode = ref("gh");
+/** Repositórios monitorados (slugs) e a lista do workspace para marcar. */
+const monitored = ref<string[]>([]);
+const repoList = ref<BitbucketRepo[]>([]);
+const repoFilter = ref("");
+const reposLoading = ref(false);
+const reposError = ref("");
 const reposRoot = ref("");
 const jiraSiteInput = ref("");
+const syncScope = ref<"mine" | "all">("mine");
 const tokenSaved = ref(false);
 const tokenInput = ref("");
 const account = ref<BitbucketAccount | null>(null);
-const testApps = ref<(TestAppView & { reposText: string; hostsText: string; newPassword: string })[]>([]);
 const busy = ref(false);
 /** Projetos ocultados na tela "Minhas branches". */
 const hiddenProjects = ref<string[]>([]);
 const message = ref<{ kind: "ok" | "error"; text: string } | null>(null);
 
+/** Os campos já têm o que está salvo. Antes disso, Salvar gravaria os vazios por cima. */
+const ready = ref(false);
+
 async function load() {
   try {
+    const get = api.settingGet;
+    email.value = (await get<string>("bitbucket.email")) ?? "";
+    workspace.value = (await get<string>("bitbucket.workspace")) ?? "";
+    const r = await get<string[] | string>("bitbucket.repos");
+    monitored.value = Array.isArray(r) ? r : (r ?? "").split(",").map((x) => x.trim()).filter(Boolean);
+    githubRepos.value = ((await get<string[]>("github.repos")) ?? []).join(", ");
+    githubMode.value = (await get<string>("github.auth_mode")) ?? "gh";
+    reposRoot.value = (await get<string>("repos.root")) ?? "";
+    jiraSiteInput.value = (await get<string>("jira.site")) ?? "";
+    syncScope.value = (await get<string>("sync.scope")) === "all" ? "all" : "mine";
+    hiddenProjects.value = (await get<string[]>("branches.hidden")) ?? [];
+    ready.value = true;
+  } catch (e) {
+    message.value = { kind: "error", text: errorText(e) };
+    return;
+  }
+  // o cofre pode falhar (sem Secret Service, por exemplo) sem levar os campos junto
+  try {
     info.value = await api.appInfo();
-    email.value = (await api.settingGet<string>("bitbucket.email")) ?? "";
-    workspace.value = (await api.settingGet<string>("bitbucket.workspace")) ?? "";
-    const r = await api.settingGet<string[] | string>("bitbucket.repos");
-    repos.value = Array.isArray(r) ? r.join(", ") : (r ?? "");
-    githubRepos.value = ((await api.settingGet<string[]>("github.repos")) ?? []).join(", ");
-    githubMode.value = (await api.settingGet<string>("github.auth_mode")) ?? "gh";
     githubTokenSaved.value = (await api.secretStatus("github")).saved;
-    reposRoot.value = (await api.settingGet<string>("repos.root")) ?? "";
-    jiraSiteInput.value = (await api.settingGet<string>("jira.site")) ?? "";
     tokenSaved.value = (await api.secretStatus("bitbucket")).saved;
     account.value = await api.bitbucketAccount();
-    setTestApps(await api.testAppsGet());
-    hiddenProjects.value = (await api.settingGet<string[]>("branches.hidden")) ?? [];
+    if (tokenSaved.value) loadRepos();
   } catch (e) {
     message.value = { kind: "error", text: errorText(e) };
   }
+}
+
+/** Lista os repositórios do workspace salvo (precisa do token). Não bloqueia o resto da tela. */
+async function loadRepos() {
+  reposLoading.value = true;
+  reposError.value = "";
+  try {
+    repoList.value = await api.bitbucketRepos();
+  } catch (e) {
+    reposError.value = errorText(e);
+  } finally {
+    reposLoading.value = false;
+  }
+}
+
+/** Os da lista mais os monitorados que o workspace não mostra (apagados, sem acesso); marcados primeiro. */
+const repoRows = computed(() => {
+  const inList = new Set(repoList.value.map((r) => r.slug));
+  const rows = [
+    ...repoList.value.map((r) => ({ slug: r.slug, name: r.name, outside: false })),
+    ...monitored.value.filter((s) => !inList.has(s)).map((s) => ({ slug: s, name: s, outside: true })),
+  ];
+  const q = repoFilter.value.trim().toLowerCase();
+  const shown = q ? rows.filter((r) => r.slug.toLowerCase().includes(q) || r.name.toLowerCase().includes(q)) : rows;
+  const on = (r: { slug: string }) => monitored.value.includes(r.slug);
+  return [...shown.filter(on), ...shown.filter((r) => !on(r))];
+});
+
+function toggleRepo(slug: string, checked: boolean) {
+  monitored.value = checked ? [...new Set([...monitored.value, slug])] : monitored.value.filter((s) => s !== slug);
 }
 
 async function run(action: () => Promise<void>, ok: string) {
@@ -70,59 +119,22 @@ async function showProject(slug: string) {
   }
 }
 
-function setTestApps(v: TestAppView[]) {
-  testApps.value = v.map((a) => ({ ...a, reposText: a.repos.join(", "), hostsText: a.allowed_hosts.join(", "), newPassword: "" }));
-}
-
 const splitList = (s: string) => s.split(",").map((x) => x.trim()).filter(Boolean);
-const plainApps = (): TestApp[] =>
-  testApps.value.map((a) => ({
-    id: a.id,
-    name: a.name,
-    base_url: a.base_url.trim(),
-    login_url: a.login_url.trim(),
-    username: a.username.trim(),
-    allowed_hosts: splitList(a.hostsText),
-    repos: splitList(a.reposText),
-  }));
-
-const saveTestApp = (id: string) =>
-  run(async () => {
-    const app = testApps.value.find((a) => a.id === id);
-    setTestApps(await api.testAppSave(plainApps(), id, app?.newPassword || undefined));
-  }, "Ambiente de teste salvo.");
-
-const newAppName = ref("");
-
-function addTestApp() {
-  const name = newAppName.value.trim();
-  if (!name) return;
-  newAppName.value = "";
-  const id = name.toLowerCase().normalize("NFD").replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
-  if (!id || testApps.value.some((a) => a.id === id)) return;
-  testApps.value.push({
-    id, name, base_url: "", login_url: "", username: "", allowed_hosts: [], repos: [],
-    password_saved: false, effective_hosts: [], reposText: "", hostsText: "", newPassword: "",
-  });
-}
-
 const saveAccount = () =>
   run(async () => {
     await api.settingSet("bitbucket.email", email.value.trim());
     await api.settingSet("bitbucket.workspace", workspace.value.trim());
-    await api.settingSet(
-      "bitbucket.repos",
-      repos.value.split(",").map((s) => s.trim()).filter(Boolean),
-    );
+    await api.settingSet("bitbucket.repos", monitored.value);
   }, "Bitbucket salvo.");
 
 const saveProjectSettings = () => run(async () => {
     await api.settingSet("repos.root", reposRoot.value.trim());
+    await api.settingSet("sync.scope", syncScope.value);
     const site = normalizeJiraSite(jiraSiteInput.value);
     await api.settingSet("jira.site", site);
     jiraSiteInput.value = site;
     jiraSite.value = site;
-  }, "Pasta dos projetos e Jira salvos.");
+  }, "Pasta dos projetos, Jira e lista de PRs salvos.");
 
 const saveGithubRepos = () => run(async () => {
   await api.settingSet("github.repos", splitList(githubRepos.value));
@@ -153,6 +165,7 @@ const saveToken = () =>
     account.value = await api.bitbucketSaveToken(tokenInput.value);
     tokenSaved.value = true;
     tokenInput.value = "";
+    loadRepos();
   }, "Token salvo.");
 
 const deleteToken = () =>
@@ -166,13 +179,14 @@ onMounted(load);
 
 <template>
   <p v-if="message" :class="['msg', message.kind]">{{ message.text }}</p>
+  <ClaudeAccount />
   <section class="card">
     <h2>GitHub.com</h2>
     <form class="grid" @submit.prevent="saveGithubRepos">
       <label class="wide">Repositórios monitorados (owner/repo, separados por vírgula)
         <input v-model="githubRepos" placeholder="minha-org/meu-repo" />
       </label>
-      <div><button type="submit" :disabled="busy">Salvar repositórios</button></div>
+      <div><button type="submit" :disabled="busy || !ready">Salvar repositórios</button></div>
     </form>
     <p class="muted small">Autenticação atual: {{ githubMode === "token" ? "token" : "GitHub CLI" }} {{ githubAccount ? `(${githubAccount})` : "" }}</p>
     <div class="token">
@@ -187,7 +201,7 @@ onMounted(load);
     </div>
   </section>
   <section class="card">
-    <h2>Projetos locais e Jira</h2>
+    <h2>Projetos locais, Jira e lista de PRs</h2>
     <form class="grid" @submit.prevent="saveProjectSettings">
       <label class="wide">
         Pasta dos clones locais (cada repo em &lt;pasta&gt;/&lt;repo&gt;; GitHub também aceita &lt;pasta&gt;/&lt;owner&gt;/&lt;repo&gt;)
@@ -197,7 +211,14 @@ onMounted(load);
         Site do Jira (opcional; deixe vazio para usar apenas a descrição da PR e GitHub Issues)
         <input v-model="jiraSiteInput" type="text" autocomplete="off" placeholder="empresa.atlassian.net" />
       </label>
-      <div><button type="submit" :disabled="busy">Salvar</button></div>
+      <label class="wide">
+        PRs que o Crivo lista
+        <select v-model="syncScope">
+          <option value="mine">Só os meus (revisor ou autor)</option>
+          <option value="all">Todos os PRs abertos dos repositórios (agente autônomo)</option>
+        </select>
+      </label>
+      <div><button type="submit" :disabled="busy || !ready">Salvar</button></div>
     </form>
   </section>
   <section class="card">
@@ -211,11 +232,30 @@ onMounted(load);
         Workspace
         <input v-model="workspace" type="text" autocomplete="off" placeholder="minha-empresa" />
       </label>
-      <label class="wide">
-        Repositórios monitorados (separados por vírgula)
-        <input v-model="repos" type="text" autocomplete="off" placeholder="meu-back, meu-front" />
-      </label>
-      <div><button type="submit" :disabled="busy">Salvar</button></div>
+      <div class="wide repo-picker">
+        <div class="repo-head">
+          <span>Repositórios monitorados ({{ monitored.length }})</span>
+          <button type="button" class="secondary small-btn" :disabled="reposLoading || !tokenSaved" @click="loadRepos">
+            {{ reposLoading ? "Buscando…" : "Atualizar lista" }}
+          </button>
+        </div>
+        <p v-if="!tokenSaved" class="muted small">Salve e valide o token para listar os repositórios do workspace.</p>
+        <p v-else-if="reposError" class="msg error">{{ reposError }}</p>
+        <input v-if="repoRows.length > 8 || repoFilter" v-model="repoFilter" type="search" autocomplete="off" placeholder="filtrar repositórios" />
+        <ul v-if="repoRows.length" class="repo-list">
+          <li v-for="r in repoRows" :key="r.slug" :class="{ on: monitored.includes(r.slug) }">
+            <label class="check repo-row">
+              <input type="checkbox" :checked="monitored.includes(r.slug)" @change="toggleRepo(r.slug, ($event.target as HTMLInputElement).checked)" />
+              <span class="repo-slug">{{ r.slug }}</span>
+              <span v-if="r.name !== r.slug" class="repo-name">{{ r.name }}</span>
+              <span v-if="r.outside" class="badge off push">fora do workspace</span>
+            </label>
+          </li>
+        </ul>
+        <p v-else-if="tokenSaved && !reposLoading && !reposError" class="muted small">Nenhum repositório encontrado.</p>
+        <p class="muted small">Mudou o workspace? Salve e use "Atualizar lista". A seleção só vale depois de Salvar.</p>
+      </div>
+      <div><button type="submit" :disabled="busy || !ready">Salvar</button></div>
     </form>
 
     <div class="token">
@@ -235,41 +275,15 @@ onMounted(load);
         <button v-if="tokenSaved" type="button" class="secondary" :disabled="busy" @click="deleteToken">Remover</button>
       </form>
       <p class="muted small">
-        Somente leitura: <code>read:pullrequest</code>, <code>read:repository</code>, <code>read:user</code>. O app recusa token com escopo de escrita. Fica no
-        cofre do sistema e nunca volta para esta tela.
+        Leitura: <code>read:pullrequest</code>, <code>read:repository</code>, <code>read:user</code>. Para publicar os
+        achados como comentário no PR, acrescente <code>write:pullrequest</code> (qualquer outro escopo de escrita é
+        recusado). Fica no cofre do sistema e nunca volta para esta tela.
       </p>
     </div>
 
   </section>
 
-  <section class="card">
-    <h2>Ambientes de teste (navegador)</h2>
-    <p class="muted small">
-      O teste no navegador só roda quando o seu clone do repositório está no commit do PR (use o botão Checkout na
-      lista). Use apenas usuário e senha de <strong>desenvolvimento</strong>.
-    </p>
-    <p v-if="!testApps.length" class="muted small">Nenhum ambiente configurado.</p>
-    <form v-for="a in testApps" :key="a.id" class="grid test-app" @submit.prevent="saveTestApp(a.id)">
-      <h3 class="wide-row">{{ a.name }} <code class="muted small">{{ a.id }}</code></h3>
-      <label>URL da aplicação local<input v-model="a.base_url" type="url" placeholder="http://localhost:8080" /></label>
-      <label>URL de login (opcional)<input v-model="a.login_url" type="url" /></label>
-      <label>Usuário de teste<input v-model="a.username" type="text" autocomplete="off" /></label>
-      <label>
-        Senha de teste <span :class="['badge', a.password_saved ? 'ok' : 'off']">{{ a.password_saved ? "salva" : "não salva" }}</span>
-        <input v-model="a.newPassword" type="password" autocomplete="off" :placeholder="a.password_saved ? 'manter a atual' : ''" />
-      </label>
-      <label class="wide">Repositórios testados aqui (vírgula)<input v-model="a.reposText" type="text" /></label>
-      <label class="wide">
-        Hosts permitidos no Chrome (vazio = {{ a.effective_hosts.join(", ") || "host da URL + localhost" }})
-        <input v-model="a.hostsText" type="text" />
-      </label>
-      <div><button type="submit" :disabled="busy">Salvar ambiente</button></div>
-    </form>
-    <form @submit.prevent="addTestApp">
-      <input v-model="newAppName" type="text" placeholder="nome do novo ambiente (ex.: Beta)" />
-      <button class="secondary" type="submit" :disabled="!newAppName.trim()">Adicionar ambiente</button>
-    </form>
-  </section>
+  <WebhookSettings />
 
   <section class="card">
     <h2>Minhas branches</h2>

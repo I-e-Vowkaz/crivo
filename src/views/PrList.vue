@@ -1,8 +1,10 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref } from "vue";
+import { computed, onMounted, ref } from "vue";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { api, cardUrl, errorText, events, formatDate, type Pr, type SyncResult } from "../api";
+import { api, cardUrl, errorText, events, formatDate, taskNotice, type Pr, type SyncResult } from "../api";
+import { useLive } from "../live";
 import ReviewPanel from "./ReviewPanel.vue";
+import SieveScene from "./SieveScene.vue";
 
 const emit = defineEmits<{ (e: "go-mine"): void }>();
 
@@ -14,7 +16,7 @@ const error = ref("");
 const open = ref<{ pr: Pr; runId: string } | null>(null);
 const notice = ref("");
 const checkingOut = ref<number | null>(null);
-const unlisten: (() => void)[] = [];
+const live = useLive();
 
 async function load() {
   try {
@@ -46,19 +48,35 @@ async function sync() {
 /** PR cujo último review já cobre os mesmos commits: espera confirmação antes de gastar de novo. */
 const confirmRepeat = ref<Pr | null>(null);
 
+/** PRs com o pedido de review saindo (evita o clique duplo). */
+const starting = ref<number[]>([]);
+
+/**
+ * Revisa o PR e os outros repositórios da mesma task (o PR do outro lado e os clones com a branch
+ * da task), cada um com o próprio review, lendo os outros como contexto. O painel abre no PR clicado.
+ */
 async function review(pr: Pr, force = false) {
   error.value = "";
+  notice.value = "";
   if (!force && pr.same_commits_reviewed_at) {
     confirmRepeat.value = pr;
     return;
   }
   confirmRepeat.value = null;
+  // o par também começa agora: o botão dele fica travado até a lista recarregar
+  const ids = pr.peer ? [pr.id, pr.peer.id] : [pr.id];
+  starting.value = [...starting.value, ...ids];
+  const before = open.value?.runId;
   try {
-    const runId = await api.reviewStart(pr.id);
-    open.value = { pr, runId };
+    const r = await api.reviewStartTask(pr.id);
+    // quem abriu outro painel enquanto o review começava fica nele
+    if (open.value?.runId === before) open.value = { pr, runId: r.run_id };
+    notice.value = taskNotice(r);
     await load();
   } catch (e) {
     error.value = errorText(e);
+  } finally {
+    starting.value = starting.value.filter((id) => !ids.includes(id));
   }
 }
 
@@ -69,7 +87,7 @@ async function checkout(pr: Pr) {
   try {
     const r = await api.checkoutPr(pr.id);
     notice.value = r.at_pr_commit
-      ? `${r.repo} agora está em ${r.branch} (${r.head.slice(0, 10)}), no commit do PR. O teste no navegador já pode rodar.`
+      ? `${r.repo} agora está em ${r.branch} (${r.head.slice(0, 10)}), no commit do PR.`
       : `${r.repo} está em ${r.branch} (${r.head.slice(0, 10)}), mas não no commit que o app conhece: clique em Atualizar.`;
   } catch (e) {
     error.value = errorText(e);
@@ -116,9 +134,28 @@ function toggleFocus(k: Focus) {
   focus.value = focus.value === k ? "all" : k;
 }
 
+// front e back da mesma task ficam um embaixo do outro, na posição do mais recente
+function pairUp(list: Pr[]): Pr[] {
+  const byId = new Map(list.map((p) => [p.id, p]));
+  const out: Pr[] = [];
+  const seen = new Set<number>();
+  for (const p of list) {
+    if (seen.has(p.id)) continue;
+    out.push(p);
+    seen.add(p.id);
+    const q = p.peer && byId.get(p.peer.id);
+    if (q && !seen.has(q.id)) {
+      out.push(q);
+      seen.add(q.id);
+    }
+  }
+  return out;
+}
 const toReview = computed(() =>
-  toReviewAll.value.filter(
-    (p) => (showApproved.value || !p.approved_by_me) && (!term.value || matches(p)) && focusTest[focus.value](p),
+  pairUp(
+    toReviewAll.value.filter(
+      (p) => (showApproved.value || !p.approved_by_me) && (!term.value || matches(p)) && focusTest[focus.value](p),
+    ),
   ),
 );
 // os meus PRs ficam na aba própria (correção dos comentários): não faz sentido revisar o próprio PR
@@ -126,23 +163,17 @@ const sections = computed(() => [{ title: "Para eu revisar", list: toReview.valu
 
 const approvals = (pr: Pr) => pr.reviewers.filter((r) => r.approved).length;
 const repoErrors = computed(() => (syncInfo.value?.repos ?? []).filter((r) => r.error));
+/** Lista vazia de verdade: já sincronizou, sem filtro e sem erro. */
+const resting = computed(() => !!lastSync.value && !term.value && !error.value && !repoErrors.value.length);
 const fetchWarnings = computed(() => (syncInfo.value?.repos ?? []).filter((r) => r.fetch_error));
 
 // a lista relê o banco sozinha: o timer das 10h atualiza com o app aberto
-let timer: ReturnType<typeof setInterval> | undefined;
-const onFocus = () => load();
-
 onMounted(async () => {
+  live.on(events.onReviewUpdate(() => load()));
+  live.every(30_000, load);
+  live.focus(load);
   await load();
-  unlisten.push(await events.onReviewUpdate(() => load()));
-  timer = setInterval(load, 30_000);
-  window.addEventListener("focus", onFocus);
-  if (!prs.value.length) sync();
-});
-onUnmounted(() => {
-  unlisten.forEach((u) => u());
-  if (timer) clearInterval(timer);
-  window.removeEventListener("focus", onFocus);
+  if (!prs.value.length && !live.gone()) sync();
 });
 </script>
 
@@ -211,7 +242,9 @@ onUnmounted(() => {
             <span class="muted">({{ approvedHidden }})</span>
           </label>
         </h2>
-        <p v-if="!s.list.length" class="muted small">{{ term ? "Nenhum PR encontrado." : "Nenhum PR aberto." }}</p>
+        <SieveScene v-if="syncing && !prs.length" scene="loading" />
+        <SieveScene v-else-if="!s.list.length && resting" scene="idle" text="Nenhum PR aberto. A peneira tirou um cochilo." />
+        <p v-else-if="!s.list.length" class="muted small">{{ term ? "Nenhum PR encontrado." : "Nenhum PR aberto." }}</p>
         <table v-else>
           <tbody>
             <tr
@@ -233,6 +266,15 @@ onUnmounted(() => {
                   ><code v-else>{{ pr.source_branch }}</code>
                   → <code>{{ pr.dest_branch }}</code> · {{ pr.author }} ·
                   {{ formatDate(pr.updated_on) }}
+                  <template v-if="pr.peer">
+                    · par:
+                    <a
+                      href="#"
+                      title="O review lê o outro lado da task como contexto"
+                      @click.prevent.stop="openUrl(pr.peer.url)"
+                      >{{ pr.peer.repo }}#{{ pr.peer.bb_id }}</a
+                    >
+                  </template>
                   <span
                     v-if="pr.needs_rereview"
                     class="badge warn"
@@ -269,7 +311,8 @@ onUnmounted(() => {
                   </button>
                   <button
                     :class="{ secondary: !!pr.last_run && !pr.needs_rereview && pr.last_run.status === 'completed' }"
-                    :disabled="pr.last_run?.status === 'running'"
+                    :disabled="pr.last_run?.status === 'running' || starting.includes(pr.id)"
+                    title="Revisa também os outros repositórios com a branch desta task, cada um com o próprio review"
                     @click.stop="review(pr)"
                   >
                     {{ pr.last_run ? "Revisar de novo" : "Revisar" }}
@@ -288,7 +331,6 @@ onUnmounted(() => {
       :pr="open.pr"
       :run-id="open.runId"
       @close="open = null"
-      @rerun="(id) => { open = open && { ...open, runId: id }; load(); }"
     />
   </div>
 </template>

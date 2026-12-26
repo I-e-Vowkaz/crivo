@@ -47,6 +47,16 @@ export interface LastRun {
   outdated: boolean;
 }
 
+/** PR aberto do outro lado da mesma task (front ↔ back, pela branch ou pela chave do card). */
+export interface PeerPr {
+  id: number;
+  repo: string;
+  bb_id: number;
+  url: string;
+  /** Também está em "Para eu revisar". */
+  review_requested: boolean;
+}
+
 export interface Pr {
   id: number;
   repo: string;
@@ -69,6 +79,8 @@ export interface Pr {
   dest_branch: string;
   updated_on: string;
   last_run: LastRun | null;
+  /** O review lê este PR como contexto (só leitura) e vice-versa. */
+  peer: PeerPr | null;
   /** Comentários no PR, como vem da listagem do Bitbucket (inclui os meus). */
   comment_count: number | null;
   /** Última análise dos comentários (só nos meus PRs). */
@@ -201,6 +213,12 @@ export interface Finding {
   rc_reason: string | null;
 }
 
+/** Achado de um review anterior que o atual não repete (selo "corrigido"). */
+export interface ResolvedFinding extends Finding {
+  from_run_id: string;
+  from_started_at: string;
+}
+
 export interface Run {
   id: string;
   /** Nulo no review de branch local (`repo_slug` + `branch`). */
@@ -218,10 +236,6 @@ export interface Run {
   cost_usd: number | null;
   error: string | null;
   warning: string | null;
-  browser_status: "blocked" | "running" | "completed" | "failed" | "cancelled" | null;
-  browser_note: string | null;
-  browser_checkout_pr_id: number | null;
-  browser_checkout_label: string | null;
   /** Pedido de mudanças montado pelo rc-validator (só PR do GitHub); nulo quando não se aplica. */
   rc_status: "running" | "completed" | "failed" | "cancelled" | "not_needed" | null;
   rc_summary: string | null;
@@ -229,12 +243,65 @@ export interface Run {
   rc_sent_url: string | null;
   run_dir: string;
   findings: Finding[];
-  browser_tests: BrowserTest[];
+  /** Achados de reviews anteriores, com o código em outro commit, que este review não repete. */
+  resolved: ResolvedFinding[];
   log: string[];
   /** Etapas com hora (vazio nas execuções anteriores a 24/11/2026). */
   steps: RunStep[];
   /** Chamadas ao Claude, com modelo, custo e duração. */
   calls: RunCall[];
+  /** Critérios do card com a evidência no código; nulo se a etapa não rodou. */
+  card_check: CardCheck | null;
+  /** O que o PR fez contra o que foi pedido; nulo se a etapa não rodou. */
+  delivery: Delivery | null;
+  /** Achados que valem, do maior risco para o menor. */
+  risks: Risk[];
+  /** O relato e a tabela de achados em Markdown. */
+  delivery_text: string | null;
+}
+
+export type DeliveryStatus = "entregue" | "parcial" | "diferente" | "faltando" | "nao_verificavel";
+export type RiskLevel = "critico" | "alto" | "medio" | "baixo";
+export interface CodeRef {
+  file: string;
+  line: number;
+}
+
+export interface Risk {
+  seq: number;
+  title: string;
+  risk: RiskLevel;
+}
+
+export interface Delivery {
+  status: "completed" | "failed";
+  /** Card comparado; nulo quando a fonte foi a descrição do PR. */
+  card_key: string | null;
+  summary: string;
+  changes: { title: string; detail: string; refs: CodeRef[] }[];
+  comparison: { requested: string; delivered: string; status: DeliveryStatus; refs: CodeRef[] }[];
+  /** O que o PR mudou sem ninguém pedir. */
+  extras: string[];
+  note: string | null;
+}
+
+export type CriterionStatus = "atendido" | "parcial" | "nao_atendido" | "nao_verificavel";
+
+export interface CardCheck {
+  status: "completed" | "failed";
+  criteria: Criterion[];
+  /** O que não foi conferido, ou o motivo da falha. */
+  note: string | null;
+}
+
+export interface Criterion {
+  criterion: string;
+  status: CriterionStatus;
+  evidence: string;
+  /** `arquivo:linha` conferidos no commit do PR. */
+  refs: { file: string; line: number }[];
+  /** Achados (`F3`) que mostram a falha do critério. */
+  findings: string[];
 }
 
 export interface RunStep {
@@ -279,34 +346,6 @@ export interface Usage {
   agents: AgentUsage[];
   /** Os 30 reviews concluídos mais recentes, do mais antigo ao mais novo. */
   recent: { id: string; started_at: string; cost_usd: number; label: string }[];
-}
-
-export interface BrowserTest {
-  seq: number;
-  title: string | null;
-  url: string | null;
-  preconditions: string | null;
-  actions: string[];
-  expected: string | null;
-  observed: string | null;
-  evidence: string | null;
-  status: "aprovado" | "reprovado" | "bloqueado" | "nao_executado";
-  finding_ref: string | null;
-}
-
-export interface TestApp {
-  id: string;
-  name: string;
-  base_url: string;
-  login_url: string;
-  username: string;
-  allowed_hosts: string[];
-  repos: string[];
-}
-
-export interface TestAppView extends TestApp {
-  password_saved: boolean;
-  effective_hosts: string[];
 }
 
 export interface CheckoutResult {
@@ -377,7 +416,41 @@ export interface LimitState {
   retry_at: number;
 }
 
+export interface BitbucketRepo {
+  slug: string;
+  name: string;
+  updated_on: string | null;
+}
+
+export interface PublishResult {
+  posted: { seq: number; remote_id: string; url: string | null; inline: boolean }[];
+  already: number[];
+  failed: [number, string][];
+}
+
+/** Receptor de webhooks do app. */
+export interface WebhookSettings {
+  enabled: boolean;
+  port: number;
+  bind: string;
+  /** Publicar no PR sem esperar a confirmação. */
+  publish: boolean;
+}
+
+export interface WebhookView extends WebhookSettings {
+  secret_saved: boolean;
+  /** Onde está ouvindo; nulo quando parado. */
+  address: string | null;
+  error: string | null;
+  /** Últimos eventos: hora (epoch, em segundos) e texto. */
+  log: [number, string][];
+}
+
 export const api = {
+  webhookGet: () => invoke<WebhookView>("webhook_get"),
+  /** Grava e reinicia o receptor. */
+  webhookSave: (settings: WebhookSettings) => invoke<void>("webhook_save", { settings }),
+  webhookSaveSecret: (value: string) => invoke<void>("webhook_save_secret", { value }),
   appInfo: () => invoke<AppInfo>("app_info"),
   secretStatus: (kind: SecretKind) => invoke<SecretStatus>("secret_status", { kind }),
   secretDelete: (kind: SecretKind) => invoke<SecretStatus>("secret_delete", { kind }),
@@ -385,6 +458,8 @@ export const api = {
   settingSet: (key: string, value: unknown) => invoke<void>("setting_set", { key, value }),
   /** Valida o token contra a API e só então salva. */
   bitbucketSaveToken: (value: string) => invoke<BitbucketAccount>("bitbucket_save_token", { value }),
+  /** Repositórios do workspace (mais recentes primeiro), para escolher os monitorados. */
+  bitbucketRepos: () => invoke<BitbucketRepo[]>("bitbucket_list_repos"),
   bitbucketValidate: () => invoke<BitbucketAccount>("bitbucket_validate"),
   bitbucketAccount: () => invoke<BitbucketAccount | null>("bitbucket_account"),
   githubSaveToken: (value: string) => invoke<{login: string; mode: string}>("github_save_token", { value }),
@@ -404,14 +479,18 @@ export const api = {
   nodeRuntimes: () => invoke<NodeRuntime[]>("node_runtimes"),
   triggerPreview: (trigger: Trigger) => invoke<string>("trigger_preview", { trigger }),
   reviewStart: (prId: number) => invoke<string>("review_start", { prId }),
+  reviewStartTask: (prId: number) => invoke<TaskStart>("review_start_task", { prId }),
+  /** Publica os achados `seqs` no PR. `requestChanges`: pede mudanças (só GitHub). */
+  reviewPublish: (runId: string, seqs: number[], requestChanges = false) =>
+    invoke<PublishResult>("review_publish", { runId, seqs, improvements: false, requestChanges }),
+  /** Texto de cada achado no formato do comentário do PR (Markdown). */
+  reviewCommentText: (runId: string, seqs: number[]) => invoke<string[]>("review_comment_text", { runId, seqs }),
+  /** seq do achado já publicado → link (pode faltar). */
+  reviewPublished: (runId: string) => invoke<Record<number, string | null>>("review_published", { runId }),
   reviewCancel: (runId: string) => invoke<void>("review_cancel", { runId }),
   reviewGet: (runId: string) => invoke<Run>("review_get", { runId }),
-  publishFindings: (runId: string, seqs: number[], requestChanges: boolean) => invoke<{seq: number; url: string | null}[]>("publish_findings", { runId, seqs, requestChanges }),
   sendRequestChanges: (runId: string, skip: number[]) =>
     invoke<{ url: string | null; event: "REQUEST_CHANGES" | "COMMENT"; comments: number }>("send_request_changes", { runId, skip }),
-  testAppsGet: () => invoke<TestAppView[]>("test_apps_get"),
-  testAppSave: (apps: TestApp[], passwordFor?: string, password?: string) =>
-    invoke<TestAppView[]>("test_app_save", { apps, passwordFor, password }),
   /** fetch → checkout → pull --ff-only no clone local (recusa se houver alteração sem commit). */
   checkoutPr: (prId: number) => invoke<CheckoutResult>("checkout_pr", { prId }),
   chatAsk: (runId: string, question: string) => invoke<void>("chat_ask", { runId, question }),
@@ -423,6 +502,12 @@ export const api = {
     invoke<FileDiff>("diff_file", { runId, view, baseSha, headSha, path, oldPath }),
   claudeLimitGet: () => invoke<LimitState | null>("claude_limit_get"),
   claudeLimitClear: () => invoke<void>("claude_limit_clear"),
+  /** Conta do Claude Code e login em andamento. `again` esquece a última recusa. */
+  claudeLoginGet: (again = false) => invoke<ClaudeLogin>("claude_login_get", { again }),
+  claudeLoginStart: () => invoke<void>("claude_login_start"),
+  claudeLoginCode: (code: string) => invoke<void>("claude_login_code", { code }),
+  claudeLoginCancel: () => invoke<void>("claude_login_cancel"),
+  claudeLogout: () => invoke<void>("claude_logout"),
   /** Última análise dos comentários do PR (null se nunca rodou). */
   fixGet: (prId: number) => invoke<FixSession | null>("fix_get", { prId }),
   /** Última correção da branch local (null se nunca rodou). */
@@ -447,7 +532,27 @@ export const api = {
   /** Repositórios da pasta configurada e as branches locais (sem rede). */
   localBranches: () => invoke<LocalProject[]>("local_branches"),
   reviewStartBranch: (repoSlug: string, branch: string) => invoke<string>("review_start_branch", { repoSlug, branch }),
+  /** A branch e os outros repositórios da mesma task, cada um com o próprio review. */
+  reviewStartBranchTask: (repoSlug: string, branch: string) =>
+    invoke<TaskStart>("review_start_branch_task", { repoSlug, branch }),
 };
+
+/** "Revisar" em Para eu revisar: o PR clicado e os outros repositórios da mesma task. */
+export interface TaskStart {
+  run_id: string;
+  started: string[];
+  skipped: string[];
+}
+
+/** Aviso do que também começou e do que ficou de fora num review da task inteira. */
+export function taskNotice(r: TaskStart): string {
+  return [
+    r.started.length ? `Também começou o review de ${r.started.join(", ")}.` : "",
+    r.skipped.length ? `Ficaram de fora ${r.skipped.join("; ")}.` : "",
+  ]
+    .filter(Boolean)
+    .join(" ");
+}
 
 export interface LocalBranch {
   name: string;
@@ -512,6 +617,18 @@ export interface NodeRuntime {
   source: string;
 }
 
+export interface ClaudeLogin {
+  /** `unknown`: o Claude Code não disse se há login. */
+  status: "ready" | "signed-out" | "missing" | "unknown";
+  sign_in: "none" | "waiting" | "done" | "failed";
+  url: string | null;
+  account: { email: string; plan: string } | null;
+  /** Uma execução foi recusada por falta de login, mesmo que `status` diga que há. */
+  refused: boolean;
+  /** Variável de credencial do ambiente que o app usa no lugar do login. */
+  from_env: string | null;
+}
+
 export const events = {
   onTriggerStatus: (cb: (e: { id: string; state: TriggerState }) => void): Promise<UnlistenFn> =>
     listen("trigger-status", (ev) => cb(ev.payload as never)),
@@ -523,6 +640,7 @@ export const events = {
     listen("review-log", (ev) => cb(ev.payload as never)),
   onClaudeLimit: (cb: (e: LimitState | null) => void): Promise<UnlistenFn> =>
     listen("claude-limit", (ev) => cb(ev.payload as LimitState | null)),
+  onClaudeLogin: (cb: () => void): Promise<UnlistenFn> => listen("claude-login", () => cb()),
   onChatUpdate: (cb: (e: { run_id: string; line: string | null; busy: boolean }) => void): Promise<UnlistenFn> =>
     listen("chat-update", (ev) => cb(ev.payload as never)),
   onFixUpdate: (

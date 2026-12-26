@@ -2,10 +2,17 @@
 //! isso fica com o hook `guard-git.py`.
 
 use std::path::Path;
+use std::time::Duration;
 
 use tokio::process::Command;
 
 use crate::error::{AppError, AppResult};
+
+/// Prazo das operações de rede: uma conexão que abre e para de responder não pode segurar o sync,
+/// a varredura e os reviews que esperam por ele.
+const NETWORK_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+/// Prazo do resto (`worktree add` de um repositório grande é o mais lento).
+const LOCAL_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
 pub struct Output {
     pub code: i32,
@@ -18,20 +25,30 @@ pub async fn raw(cwd: &Path, args: &[&str]) -> AppResult<Output> {
     cmd.args(args)
         .current_dir(cwd)
         // nunca travar esperando senha: o fetch usa o SSH/credencial do usuário ou falha
-        .env("GIT_TERMINAL_PROMPT", "0");
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_HTTP_LOW_SPEED_LIMIT", "1000")
+        .env("GIT_HTTP_LOW_SPEED_TIME", "60")
+        .kill_on_drop(true);
     if std::env::var_os("GIT_SSH_COMMAND").is_none() {
         // no timer do systemd não há terminal: sem BatchMode o ssh poderia esperar uma senha
-        cmd.env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes");
+        cmd.env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=4");
     }
-    let out = cmd
-        .output()
-        .await
-        .map_err(|e| AppError::Invalid(format!("não consegui rodar git: {e}")))?;
+    let sub = args.first().copied().unwrap_or_default();
+    let limit = if matches!(sub, "fetch" | "push" | "clone" | "ls-remote" | "pull") { NETWORK_TIMEOUT } else { LOCAL_TIMEOUT };
+    let out = output_within(&mut cmd, sub, limit).await?;
     Ok(Output {
         code: out.status.code().unwrap_or(-1),
         stdout: out.stdout,
         stderr: String::from_utf8_lossy(&out.stderr).trim().to_owned(),
     })
+}
+
+/// Roda o `git` até o fim ou até o prazo; no prazo, encerra o processo.
+pub(crate) async fn output_within(cmd: &mut Command, what: &str, limit: Duration) -> AppResult<std::process::Output> {
+    match tokio::time::timeout(limit, cmd.kill_on_drop(true).output()).await {
+        Ok(out) => out.map_err(|e| AppError::Invalid(format!("não consegui rodar git: {e}"))),
+        Err(_) => Err(AppError::Invalid(format!("git {what} não respondeu em {} s; encerrado", limit.as_secs()))),
+    }
 }
 
 /// Roda e exige sucesso; devolve o stdout sem espaços nas pontas.
@@ -59,7 +76,10 @@ pub async fn checkout_synced(repo: &Path, slug: &str, branch: &str) -> AppResult
             "a branch {branch} ainda não está no seu clone de {slug}; clique em Atualizar (o sync faz o fetch) e tente de novo"
         )));
     }
-    run(repo, &["checkout", "-q", branch]).await?;
+    if branch.starts_with('-') {
+        return Err(AppError::Invalid(format!("nome de branch recusado: {branch}")));
+    }
+    run(repo, &["checkout", "-q", branch, "--"]).await?;
     run(repo, &["merge", "-q", "--ff-only", &remote]).await.map_err(|e| {
         AppError::Invalid(format!("{branch} local tem commits que não estão no remoto, então não dá para avançar sozinho: {e}"))
     })?;
@@ -170,6 +190,14 @@ mod tests {
         let err = checkout_synced(&user, "repo", "PROJ-1").await.unwrap_err().to_string();
         assert!(err.contains("sem commit"), "{err}");
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn comando_parado_termina_no_prazo() {
+        let start = std::time::Instant::now();
+        let r = output_within(Command::new("sleep").arg("30"), "fetch", Duration::from_millis(200)).await;
+        assert!(r.unwrap_err().to_string().contains("não respondeu"));
+        assert!(start.elapsed() < Duration::from_secs(5));
     }
 
     #[test]

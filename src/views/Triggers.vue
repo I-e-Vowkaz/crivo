@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, ref } from "vue";
+import { computed, nextTick, onMounted, ref } from "vue";
 import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { api, errorText, events, type Trigger, type TriggerState, type TriggerView } from "../api";
+import { useLive } from "../live";
 import TriggerForm from "./TriggerForm.vue";
 
 const MAX_LINES = 5000;
@@ -15,12 +16,16 @@ const confirmDelete = ref(false);
 const copied = ref(false);
 const log = ref<string[]>([]);
 const logBox = ref<HTMLElement | null>(null);
-const unlisten: (() => void)[] = [];
+const live = useLive();
 /** Enquanto o fim do log carrega, os eventos do gatilho aberto ficam aqui para não se perderem. */
 let loadingLog: string | null = null;
 let pending: string[] = [];
 
 const open = computed(() => views.value.find((v) => v.trigger.id === openId.value) ?? null);
+/** O formulário aberto, para não jogar fora em silêncio o que a pessoa digitou. */
+const form = ref<{ dirty: () => boolean } | null>(null);
+const mayLeave = () => !editing.value || !form.value?.dirty() || window.confirm("Descartar as alterações deste gatilho?");
+
 const showPanel = computed(() => !!open.value || !!editing.value);
 
 function newTrigger(): Trigger {
@@ -90,6 +95,7 @@ function scrollEnd() {
 
 async function openTrigger(id: string) {
   if (openId.value === id && !editing.value) return;
+  if (!mayLeave()) return;
   openId.value = id;
   editing.value = null;
   confirmDelete.value = false;
@@ -169,15 +175,16 @@ async function saved(t: Trigger) {
   await openTrigger(t.id);
 }
 
-onMounted(async () => {
-  await load();
-  unlisten.push(
-    await events.onTriggerStatus((e) => {
+onMounted(() => {
+  live.on(
+    events.onTriggerStatus((e) => {
       const v = views.value.find((x) => x.trigger.id === e.id);
       if (v) v.state = e.state;
       else load();
     }),
-    await events.onTriggerLog((e) => {
+  );
+  live.on(
+    events.onTriggerLog((e) => {
       if (e.id !== openId.value) return;
       if (loadingLog === e.id) {
         pending = pending.concat(e.lines);
@@ -188,8 +195,8 @@ onMounted(async () => {
       if (follow) scrollEnd();
     }),
   );
+  load();
 });
-onUnmounted(() => unlisten.forEach((u) => u()));
 </script>
 
 <template>
@@ -247,10 +254,10 @@ onUnmounted(() => unlisten.forEach((u) => u()));
         <div>
           <h2>{{ editing.id ? "Editar gatilho" : "Novo gatilho" }}</h2>
         </div>
-        <button class="secondary" @click="editing = null">Fechar</button>
+        <button class="secondary" @click="mayLeave() && (editing = null)">Fechar</button>
       </header>
       <div class="panel-scroll">
-        <TriggerForm :key="editing.id + editing.name" :trigger="editing" @saved="saved" @cancel="editing = null" />
+        <TriggerForm ref="form" :key="editing.id + editing.name" :trigger="editing" @saved="saved" @cancel="mayLeave() && (editing = null)" />
       </div>
     </aside>
 

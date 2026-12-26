@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, reactive, ref } from "vue";
+import { computed, onMounted, reactive, ref } from "vue";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { api, cardUrl, errorText, events, formatDate, type FixSummary, type LocalBranch, type LocalProject } from "../api";
+import { api, cardUrl, errorText, events, formatDate, taskNotice, type FixSummary, type LocalBranch, type LocalProject } from "../api";
+import { useLive } from "../live";
 import BranchPanel from "./BranchPanel.vue";
 
 const PAGE = 10;
@@ -15,7 +16,7 @@ const opened = reactive<Record<string, boolean>>({});
 const page = reactive<Record<string, number>>({});
 const open = ref<{ slug: string; name: string } | null>(null);
 const confirmRepeat = ref<{ slug: string; branch: LocalBranch } | null>(null);
-const starting = ref("");
+const starting = ref<string[]>([]);
 const notice = ref("");
 
 /** Tira o projeto da lista; ele volta pelas Configurações ("Minhas branches"). */
@@ -31,7 +32,7 @@ async function hide(slug: string) {
     error.value = errorText(e);
   }
 }
-const unlisten: (() => void)[] = [];
+const live = useLive();
 
 async function load() {
   loading.value = true;
@@ -74,15 +75,19 @@ async function review(slug: string, b: LocalBranch, force = false) {
     return;
   }
   confirmRepeat.value = null;
-  starting.value = `${slug}/${b.name}`;
+  notice.value = "";
+  const key = `${slug}/${b.name}`;
+  starting.value = [...starting.value, key];
+  const before = open.value;
   try {
-    await api.reviewStartBranch(slug, b.name);
-    open.value = { slug, name: b.name };
+    // a branch e os outros repositórios da mesma task, cada um com o próprio review
+    notice.value = taskNotice(await api.reviewStartBranchTask(slug, b.name));
+    if (open.value === before) open.value = { slug, name: b.name };
     await load();
   } catch (e) {
     error.value = errorText(e);
   } finally {
-    starting.value = "";
+    starting.value = starting.value.filter((k) => k !== key);
   }
 }
 
@@ -99,20 +104,12 @@ const fixBadge = (f: FixSummary) =>
   f.status === "pushed" || f.status === "committed" ? "completed" : f.status === "analyzing" || f.status === "committing" ? "running" : f.status;
 const kindLabel: Record<LocalProject["kind"], string> = { back: "back", front: "front", outro: "outro" };
 
-let timer: ReturnType<typeof setInterval> | undefined;
-const onFocus = () => load();
-
-onMounted(async () => {
-  await load();
-  unlisten.push(await events.onReviewUpdate((e) => e.pr_id === 0 && load()));
-  unlisten.push(await events.onFixUpdate((e) => e.pr_id === 0 && e.line === null && load()));
-  timer = setInterval(load, 30_000);
-  window.addEventListener("focus", onFocus);
-});
-onUnmounted(() => {
-  unlisten.forEach((u) => u());
-  if (timer) clearInterval(timer);
-  window.removeEventListener("focus", onFocus);
+onMounted(() => {
+  live.on(events.onReviewUpdate((e) => e.pr_id === 0 && load()));
+  live.on(events.onFixUpdate((e) => e.pr_id === 0 && e.line === null && load()));
+  live.every(30_000, load);
+  live.focus(load);
+  load();
 });
 </script>
 
@@ -198,7 +195,7 @@ onUnmounted(() => {
                   <div class="actions">
                     <button
                       :class="{ secondary: b.last_run?.status === 'completed' && !b.last_run.outdated }"
-                      :disabled="!p.base || b.last_run?.status === 'running' || starting === `${p.slug}/${b.name}`"
+                      :disabled="!p.base || b.last_run?.status === 'running' || starting.includes(`${p.slug}/${b.name}`)"
                       @click.stop="review(p.slug, b)"
                     >
                       {{ b.last_run ? "Revisar de novo" : "Revisar" }}
@@ -226,6 +223,7 @@ onUnmounted(() => {
       :branch="openBranch.branch"
       @close="open = null"
       @changed="load"
+      @started="(text) => (notice = text)"
     />
   </div>
 </template>
